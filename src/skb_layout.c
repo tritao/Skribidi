@@ -698,10 +698,27 @@ static void skb__itemize(skb__layout_build_context_t* build_context, skb_layout_
 								// Missing glyph would break runs, and cause missing glyphs. During rendering we do treat control chars as spaces too.
 								const uint32_t codepoint = layout->text_props[j].flags & SKB_TEXT_PROP_CONTROL ? 32 : layout->text[j];
 								skb_font_handle_t font_handle = cur_font_handle;
-								if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, cur_font_handle, codepoint)) {
-									// Find new font
+								// A symbol fallback must not take over later ordinary text just
+								// because it also covers Latin. Reconsider font preference at
+								// grapheme boundaries, without splitting a combining sequence
+								// that only the current fallback can render in full.
+								const bool grapheme_start = j == text_range.start || (layout->text_props[j - 1].flags & SKB_TEXT_PROP_GRAPHEME_BREAK);
+								const bool current_covers = skb_font_collection_font_has_codepoint(layout->params.font_collection, cur_font_handle, codepoint);
+								if (grapheme_start || !current_covers) {
 									for (int32_t k = 0; k < fonts_count; k++) {
-										if (skb_font_collection_font_has_codepoint(layout->params.font_collection, fonts[k], codepoint)) {
+										if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, fonts[k], codepoint))
+											continue;
+										bool covers_grapheme = true;
+										if (grapheme_start && current_covers && fonts[k] != cur_font_handle) {
+											for (int32_t mark = j + 1; mark < text_range.end && !(layout->text_props[mark - 1].flags & SKB_TEXT_PROP_GRAPHEME_BREAK); mark++) {
+												const uint32_t next = layout->text_props[mark].flags & SKB_TEXT_PROP_CONTROL ? 32 : layout->text[mark];
+												if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, fonts[k], next)) {
+													covers_grapheme = false;
+													break;
+												}
+											}
+										}
+										if (covers_grapheme) {
 											font_handle = fonts[k];
 											break;
 										}
