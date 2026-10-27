@@ -256,6 +256,17 @@ typedef struct skb_font_t skb_font_t;
  */
 typedef bool skb_font_fallback_func_t(skb_font_collection_t* font_collection, const char* lang, uint8_t script, uint8_t font_family, void* context);
 
+/** Resolve a missing Unicode scalar to a font that actually covers it. The
+ * callback may add fonts and returns a handle, or zero when unavailable.
+ * Returning the handle directly also supports Common-script symbols in a run
+ * whose resolved script differs from the fallback font's script metadata.
+ */
+typedef skb_font_handle_t skb_font_codepoint_fallback_func_t(skb_font_collection_t* font_collection,
+	const char* lang, uint32_t codepoint, uint8_t font_family, void* context);
+
+SKB_API void skb_font_collection_set_on_codepoint_fallback(skb_font_collection_t* font_collection,
+	skb_font_codepoint_fallback_func_t* fallback_func, void* context);
+
 /**
  * Creates a new font collection.
  * @return created font collection.

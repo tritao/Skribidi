@@ -24,6 +24,8 @@ typedef struct skb_font_collection_t {
 
 	skb_font_fallback_func_t* fallback_func;	// Function to call when no fonts are found.
 	void* fallback_context;						// Context passed to the fallback function.
+	skb_font_codepoint_fallback_func_t* codepoint_fallback_func;
+	void* codepoint_fallback_context;
 
 } skb_font_collection_t;
 

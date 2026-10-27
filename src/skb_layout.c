@@ -672,6 +672,16 @@ static void skb__itemize(skb__layout_build_context_t* build_context, skb_layout_
 							if (fonts_count == 0) {
 								// If not fonts found, try the font family's default font.
 								fonts[0] = skb_font_collection_get_default_font(layout->params.font_collection, font_family);
+								if (!fonts[0] && layout->params.font_collection->codepoint_fallback_func) {
+									for (int32_t j = text_range.start; j < text_range.end && !fonts[0]; ++j) {
+										const uint32_t codepoint = layout->text_props[j].flags & SKB_TEXT_PROP_CONTROL ? 32 : layout->text[j];
+										const skb_font_handle_t resolved = layout->params.font_collection->codepoint_fallback_func(
+											layout->params.font_collection, hb_language_to_string(run_lang), codepoint,
+											font_family, layout->params.font_collection->codepoint_fallback_context);
+										if (skb_font_collection_font_has_codepoint(layout->params.font_collection, resolved, codepoint))
+											fonts[0] = resolved;
+									}
+								}
 								// If still not found, there's nothing we can do, so continue to next run.
 								if (!fonts[0])
 									continue;
@@ -715,6 +725,14 @@ static void skb__itemize(skb__layout_build_context_t* build_context, skb_layout_
 											}
 										}
 									}
+								}
+								if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, font_handle, codepoint)
+									&& layout->params.font_collection->codepoint_fallback_func) {
+									const skb_font_handle_t resolved = layout->params.font_collection->codepoint_fallback_func(
+										layout->params.font_collection, hb_language_to_string(run_lang), codepoint,
+										font_family, layout->params.font_collection->codepoint_fallback_context);
+									if (skb_font_collection_font_has_codepoint(layout->params.font_collection, resolved, codepoint))
+										font_handle = resolved;
 								}
 								// If no font supports the codepoint, arbitrarily pick the first one, so that we get at least invalid glyphs as output.
 								if (!font_handle)

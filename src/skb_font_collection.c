@@ -356,6 +356,15 @@ void skb_font_collection_set_on_font_fallback(skb_font_collection_t* font_collec
 	font_collection->generation = font_collection->generation == UINT64_MAX ? 1 : font_collection->generation + 1;
 }
 
+void skb_font_collection_set_on_codepoint_fallback(skb_font_collection_t* font_collection,
+	skb_font_codepoint_fallback_func_t* fallback_func, void* context)
+{
+	assert(font_collection);
+	font_collection->codepoint_fallback_func = fallback_func;
+	font_collection->codepoint_fallback_context = context;
+	font_collection->generation = font_collection->generation == UINT64_MAX ? 1 : font_collection->generation + 1;
+}
+
 static bool skb__equals_synthetic_params(hb_font_t* hb_font, const skb_font_create_params_t* params)
 {
 	if (!params)
