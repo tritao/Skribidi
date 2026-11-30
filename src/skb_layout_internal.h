@@ -145,6 +145,13 @@ typedef struct skb_layout_t {
 	int32_t shape_pieces_cap;
 	skb__shape_cache_t* shape_cache;
 
+	// The glyphs as shaping left them, before line layout placed them (SKB_LAYOUT_PARAMS_KEEP_SHAPE), and how many
+	// glyphs and clusters shaping made: line layout appends markers and ellipses after them.
+	skb_glyph_t* shaped_glyphs;
+	int32_t shaped_glyphs_count;
+	int32_t shaped_glyphs_cap;
+	int32_t shaped_clusters_count;
+
 	uint8_t should_free_instance;
 } skb_layout_t;
 

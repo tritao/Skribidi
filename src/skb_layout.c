@@ -3239,6 +3239,15 @@ static void skb__build_layout(skb__layout_build_context_t* build_context, skb_la
 	}
 	hb_buffer_destroy(buffer);
 
+	layout->shaped_glyphs_count = 0;
+	layout->shaped_clusters_count = 0;
+	if (layout->params.flags & SKB_LAYOUT_PARAMS_KEEP_SHAPE) {
+		SKB_ARRAY_RESERVE(layout->shaped_glyphs, layout->glyphs_count);
+		memcpy(layout->shaped_glyphs, layout->glyphs, (size_t)layout->glyphs_count * sizeof(skb_glyph_t));
+		layout->shaped_glyphs_count = layout->glyphs_count;
+		layout->shaped_clusters_count = layout->clusters_count;
+	}
+
 	// Break layout to lines.
 	skb__layout_lines(build_context, layout);
 
@@ -3384,6 +3393,8 @@ void skb_layout_reset(skb_layout_t* layout)
 	layout->lines_count = 0;
 	layout->layout_runs_count = 0;
 	layout->decorations_count = 0;
+	layout->shaped_glyphs_count = 0;
+	layout->shaped_clusters_count = 0;
 	layout->generation = layout->generation == UINT64_MAX ? 1 : layout->generation + 1;
 }
 
@@ -4176,12 +4187,77 @@ void skb_layout_destroy(skb_layout_t* layout)
 	skb_free(layout->layout_runs);
 	skb_free(layout->decorations);
 	skb_free(layout->lines);
+	skb_free(layout->shaped_glyphs);
 
 	bool should_free_instance = layout->should_free_instance;
 	SKB_ZERO_STRUCT(layout);
 
 	if (should_free_instance)
 		skb_free(layout);
+}
+
+skb_layout_t* skb_layout_create_reflowed(const skb_layout_t* source, skb_temp_alloc_t* temp_alloc,
+	const skb_layout_params_t* params)
+{
+	// An edited layout keeps its shape in pieces, and its kept glyphs are no longer its content's.
+	if (!source || !temp_alloc || !params || !source->shaped_glyphs || source->shape_pieces_count ||
+		source->shaped_glyphs_count <= 0 || source->shaped_clusters_count > source->clusters_count)
+		return NULL;
+
+	skb_layout_t* next = skb_layout_create(params);
+	next->params.flags |= SKB_LAYOUT_PARAMS_KEEP_SHAPE;
+
+	// The content runs' attributes follow the layout's own in the attribute array, in both layouts.
+	const int32_t source_layout_count = source->params.layout_attributes.attributes_count;
+	const int32_t next_layout_count = next->attributes_count;
+	const int32_t content_count = source->attributes_count - source_layout_count;
+	if (content_count > 0) {
+		SKB_ARRAY_RESERVE(next->attributes, next_layout_count + content_count);
+		memcpy(next->attributes + next_layout_count, source->attributes + source_layout_count,
+			(size_t)content_count * sizeof(skb_attribute_t));
+		next->attributes_count += content_count;
+	}
+	next->params.layout_attributes.attributes = next->attributes;
+	next->params.layout_attributes.attributes_count = next_layout_count;
+
+	SKB_ARRAY_RESERVE(next->content_runs, source->content_runs_count);
+	for (int32_t i = 0; i < source->content_runs_count; ++i) {
+		skb__content_run_t run = source->content_runs[i];
+		if (!skb_range_is_empty(run.attributes_range)) {
+			run.attributes_range.start += next_layout_count - source_layout_count;
+			run.attributes_range.end += next_layout_count - source_layout_count;
+		}
+		next->content_runs[i] = run;
+	}
+	next->content_runs_count = source->content_runs_count;
+
+	skb__reserve_text(next, source->text_count);
+	memcpy(next->text, source->text, (size_t)source->text_count * sizeof(*next->text));
+	memcpy(next->text_props, source->text_props, (size_t)source->text_count * sizeof(*next->text_props));
+	next->text_count = source->text_count;
+
+	SKB_ARRAY_RESERVE(next->shaping_runs, source->shaping_runs_count);
+	memcpy(next->shaping_runs, source->shaping_runs, (size_t)source->shaping_runs_count * sizeof(skb__shaping_run_t));
+	next->shaping_runs_count = source->shaping_runs_count;
+
+	SKB_ARRAY_RESERVE(next->glyphs, source->shaped_glyphs_count);
+	memcpy(next->glyphs, source->shaped_glyphs, (size_t)source->shaped_glyphs_count * sizeof(skb_glyph_t));
+	next->glyphs_count = source->shaped_glyphs_count;
+	SKB_ARRAY_RESERVE(next->clusters, source->shaped_clusters_count);
+	memcpy(next->clusters, source->clusters, (size_t)source->shaped_clusters_count * sizeof(skb_cluster_t));
+	next->clusters_count = source->shaped_clusters_count;
+
+	SKB_ARRAY_RESERVE(next->shaped_glyphs, source->shaped_glyphs_count);
+	memcpy(next->shaped_glyphs, source->shaped_glyphs, (size_t)source->shaped_glyphs_count * sizeof(skb_glyph_t));
+	next->shaped_glyphs_count = source->shaped_glyphs_count;
+	next->shaped_clusters_count = source->shaped_clusters_count;
+	next->resolved_direction = source->resolved_direction;
+
+	skb__layout_build_context_t build_context = {0};
+	build_context.temp_alloc = temp_alloc;
+	skb__layout_lines(&build_context, next);
+	skb__retain_flat_shape(next);
+	return next;
 }
 
 const skb_layout_params_t* skb_layout_get_params(const skb_layout_t* layout)

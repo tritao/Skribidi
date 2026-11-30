@@ -71,6 +71,9 @@ enum skb_layout_params_flags_t {
 	SKB_LAYOUT_PARAMS_SAME_GROUP_BEFORE = 1 << 3,
 	/** If set, the paragraph after this one has the same group tag. */
 	SKB_LAYOUT_PARAMS_SAME_GROUP_AFTER = 1 << 4,
+	/** Keep the shaped glyphs as shaping left them, so skb_layout_create_reflowed can lay the text out again without
+	 * shaping it. Costs a copy of the glyphs. */
+	SKB_LAYOUT_PARAMS_KEEP_SHAPE = 1 << 5,
 };
 
 /** Struct describing parameters that apply to the whole text layout. */
@@ -652,6 +655,19 @@ SKB_API void skb_layout_reset(skb_layout_t* layout);
  * @param layout layout to destroy.
  */
 SKB_API void skb_layout_destroy(skb_layout_t* layout);
+
+/**
+ * Creates a layout of the same content as `source`, laid out with `params`, from source's itemization and shaping:
+ * only line breaking and placement run again. `params` may differ from source's in the layout's size and in the
+ * attributes that only place lines (wrap mode, alignment, overflow); attributes that change shaping (base direction,
+ * tab stops) must be the same. The new layout keeps its shape too, so it can be reflowed again.
+ * @param source layout created with SKB_LAYOUT_PARAMS_KEEP_SHAPE and not edited since.
+ * @param temp_alloc temp alloc used while laying out.
+ * @param params the new layout's parameters.
+ * @return the new layout, or NULL if source kept no shape.
+ */
+SKB_API skb_layout_t* skb_layout_create_reflowed(const skb_layout_t* source, skb_temp_alloc_t* temp_alloc,
+	const skb_layout_params_t* params);
 
 /**
  * Returns parameters that were used to create th elayout.
