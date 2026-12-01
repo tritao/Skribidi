@@ -1078,6 +1078,17 @@ static uint64_t skb__get_glyph_hash(uint32_t gid, const skb_font_t* font, float 
 	return hash;
 }
 
+// A bitmap color glyph (CBDT, sbix): its image is painted through the color path.
+static bool skb__glyph_has_png(const skb_font_t* font, uint32_t glyph_id)
+{
+	if (!hb_ot_color_has_png(hb_font_get_face(font->hb_font)))
+		return false;
+	hb_blob_t* blob = hb_ot_color_glyph_reference_png(font->hb_font, glyph_id);
+	const bool has_png = hb_blob_get_length(blob) > 0;
+	hb_blob_destroy(blob);
+	return has_png;
+}
+
 skb_quad_t skb_image_atlas_get_glyph_quad(
 	skb_image_atlas_t* atlas, float x, float y, float pixel_scale,
 	skb_font_collection_t* font_collection, skb_font_handle_t font_handle, uint32_t glyph_id, float font_size,
@@ -1113,7 +1124,7 @@ skb_quad_t skb_image_atlas_get_glyph_quad(
 		skb__shelf_packer_handle_t packer_handle = {0};
 
 		hb_face_t* face = hb_font_get_face(font->hb_font);
-		const bool is_color = hb_ot_color_glyph_has_paint(face, glyph_id);
+		const bool is_color = hb_ot_color_glyph_has_paint(face, glyph_id) || skb__glyph_has_png(font, glyph_id);
 		const skb_image_atlas_texture_format_t requested_format = is_color
 			? SKB_IMAGE_ATLAS_FORMAT_RGBA8_PREMULTIPLIED
 			: (alpha_mode == SKB_RASTERIZE_ALPHA_SDF ? SKB_IMAGE_ATLAS_FORMAT_R8_SDF : SKB_IMAGE_ATLAS_FORMAT_R8_MASK);

@@ -851,19 +851,73 @@ static hb_bool_t skb__hb_paint_image(
 	hb_glyph_extents_t* extents,
 	void* user_data)
 {
-	SKB_UNUSED(paint_data);
-	SKB_UNUSED(blob);
-	SKB_UNUSED(width);
-	SKB_UNUSED(height);
-	SKB_UNUSED(format);
-	SKB_UNUSED(slant);
-	SKB_UNUSED(extents);
-	SKB_UNUSED(pfuncs);
-	SKB_UNUSED(user_data);
+	skb_canvas_t* c = (skb_canvas_t*)paint_data;
+	skb_rasterizer_t* rasterizer = (skb_rasterizer_t*)user_data;
 
-//	skb_canvas_t* c = (skb_canvas_t*)paint_data;
-	// Not supporting image for the time being.
-	return false;
+	if (!extents || extents->width == 0 || extents->height == 0)
+		return false;
+	unsigned int data_size = 0;
+	const uint8_t* data = (const uint8_t*)hb_blob_get_data(blob, &data_size);
+	if (!data || data_size == 0)
+		return false;
+
+	// Both forms become premultiplied RGBA, the canvas's color layout.
+	skb_image_t image = { .bpp = 4 };
+	uint8_t* pixels = NULL;
+	bool decoded = false;
+	if (format == HB_PAINT_IMAGE_FORMAT_PNG) {
+		if (!rasterizer->config.decode_image || !rasterizer->config.free_image)
+			return false;
+		pixels = rasterizer->config.decode_image(rasterizer->config.image_context, data, (int32_t)data_size, &image.width, &image.height);
+		if (!pixels)
+			return false;
+		decoded = true;
+		if (image.width <= 0 || image.height <= 0) {
+			rasterizer->config.free_image(rasterizer->config.image_context, pixels);
+			return false;
+		}
+		skb_color_t* colors = (skb_color_t*)pixels;
+		for (int32_t i = 0; i < image.width * image.height; i++)
+			colors[i] = skb_color_premult(colors[i]);
+	} else if (format == HB_PAINT_IMAGE_FORMAT_BGRA) {
+		// Already premultiplied; only the channel order differs.
+		if (width == 0 || height == 0 || (uint64_t)data_size < (uint64_t)width * height * 4)
+			return false;
+		image.width = (int32_t)width;
+		image.height = (int32_t)height;
+		pixels = skb_malloc((size_t)width * height * 4);
+		for (size_t i = 0; i < (size_t)width * height; i++) {
+			pixels[i*4 + 0] = data[i*4 + 2];
+			pixels[i*4 + 1] = data[i*4 + 1];
+			pixels[i*4 + 2] = data[i*4 + 0];
+			pixels[i*4 + 3] = data[i*4 + 3];
+		}
+	} else {
+		return false; // SVG images are not supported.
+	}
+	image.buffer = pixels;
+	image.stride_bytes = image.width * 4;
+
+	if (slant != 0.f)
+		skb__hb_push_transform(pfuncs, paint_data, 1.f, 0.f, slant, 1.f, 0.f, 0.f, user_data);
+
+	// The extents are in font units with y up, so the image's top row sits at y_bearing.
+	const float x0 = (float)extents->x_bearing;
+	const float x1 = (float)(extents->x_bearing + extents->width);
+	const float y0 = (float)extents->y_bearing;
+	const float y1 = (float)(extents->y_bearing + extents->height);
+	skb__hb_push_clip_rectangle(pfuncs, paint_data, skb_minf(x0, x1), skb_minf(y0, y1), skb_maxf(x0, x1), skb_maxf(y0, y1), user_data);
+	skb_canvas_fill_image(c, &image, skb_vec2_make(x0, y0), skb_vec2_make(x1, y1));
+	skb__hb_pop_clip(pfuncs, paint_data, user_data);
+
+	if (slant != 0.f)
+		skb__hb_pop_transform(pfuncs, paint_data, user_data);
+
+	if (decoded)
+		rasterizer->config.free_image(rasterizer->config.image_context, pixels);
+	else
+		skb_free(pixels);
+	return true;
 }
 
 static void skb__hb_paint_linear_gradient(

@@ -39,12 +39,28 @@ typedef struct skb_icon_t skb_icon_t;
 /** Opaque type for the rasterizer. Use skb_rasterizer_create() to create. */
 typedef struct skb_rasterizer_t skb_rasterizer_t;
 
+/**
+ * Decodes compressed image data (PNG) into unpremultiplied RGBA8 pixels, rows packed (stride = width * 4).
+ * The rasterizer may write to the returned pixels, and releases them with skb_free_image_func_t.
+ * @return the pixels, or NULL if the data could not be decoded.
+ */
+typedef uint8_t* skb_decode_image_func_t(void* context, const uint8_t* data, int32_t data_size, int32_t* out_width, int32_t* out_height);
+
+/** Releases pixels returned by skb_decode_image_func_t. */
+typedef void skb_free_image_func_t(void* context, uint8_t* pixels);
+
 /** Rasterizer configuration. */
 typedef struct skb_rasterizer_config_t {
 	/** Defines the zero of the SDF when converted to alpha [0..255]. Default: 128 */
 	uint8_t on_edge_value;
 	/** Defines the scale of one SDF pixel when converted to alpha [0...255]. Default: 32.0f */
 	float pixel_dist_scale;
+	/** Decodes the PNG images of bitmap color glyphs (CBDT, sbix). Without it those glyphs draw nothing. Default: NULL */
+	skb_decode_image_func_t* decode_image;
+	/** Releases what decode_image returned. Required with decode_image. */
+	skb_free_image_func_t* free_image;
+	/** Passed to decode_image and free_image. */
+	void* image_context;
 } skb_rasterizer_config_t;
 
 /** Enum describing how the alpha channel should be created. */

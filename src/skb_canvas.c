@@ -973,6 +973,95 @@ void skb_canvas_fill_linear_gradient(skb_canvas_t* c, skb_vec2_t p0, skb_vec2_t 
 	}
 }
 
+// Averages the texels under the box centered at (u, v), each weighted by its overlap with the box. A box one texel wide
+// gives bilinear filtering; a wider one averages a reduced image's area.
+static skb_color_t skb__sample_image_box(const skb_image_t* image, float u, float v, float half_w, float half_h)
+{
+	const float u0 = u - half_w, u1 = u + half_w;
+	const float v0 = v - half_h, v1 = v + half_h;
+	const int32_t x_begin = (int32_t)floorf(u0), x_end = (int32_t)ceilf(u1);
+	const int32_t y_begin = (int32_t)floorf(v0), y_end = (int32_t)ceilf(v1);
+	float r = 0.f, g = 0.f, b = 0.f, a = 0.f, total = 0.f;
+	for (int32_t y = y_begin; y < y_end; y++) {
+		const float wy = skb_minf(v1, (float)(y + 1)) - skb_maxf(v0, (float)y);
+		if (wy <= 0.f)
+			continue;
+		const skb_color_t* row = (const skb_color_t*)(image->buffer + skb_clampi(y, 0, image->height - 1) * image->stride_bytes);
+		for (int32_t x = x_begin; x < x_end; x++) {
+			const float wx = skb_minf(u1, (float)(x + 1)) - skb_maxf(u0, (float)x);
+			if (wx <= 0.f)
+				continue;
+			const skb_color_t col = row[skb_clampi(x, 0, image->width - 1)];
+			const float w = wx * wy;
+			r += w * col.r;
+			g += w * col.g;
+			b += w * col.b;
+			a += w * col.a;
+			total += w;
+		}
+	}
+	if (total <= 0.f)
+		return (skb_color_t){0};
+	const float s = 1.f / total;
+	return (skb_color_t) {
+		.r = (uint8_t)skb_minf(r * s + 0.5f, 255.f),
+		.g = (uint8_t)skb_minf(g * s + 0.5f, 255.f),
+		.b = (uint8_t)skb_minf(b * s + 0.5f, 255.f),
+		.a = (uint8_t)skb_minf(a * s + 0.5f, 255.f),
+	};
+}
+
+void skb_canvas_fill_image(skb_canvas_t* c, const skb_image_t* image, skb_vec2_t top_left, skb_vec2_t bottom_right)
+{
+	// Fill mask
+	skb_canvas_fill_mask(c);
+
+	if (!image || !image->buffer || image->bpp != 4 || image->width <= 0 || image->height <= 0)
+		return;
+	const float span_x = bottom_right.x - top_left.x;
+	const float span_y = bottom_right.y - top_left.y;
+	if (span_x == 0.f || span_y == 0.f)
+		return;
+
+	const skb_mat2_t inv = skb_mat2_inverse(c->transform_stack[c->transform_stack_count-1]);
+	// Image texels per local unit, and the footprint of one canvas pixel in texels.
+	const float scale_u = (float)image->width / span_x;
+	const float scale_v = (float)image->height / span_y;
+	const float half_w = 0.5f * skb_maxf((skb_absf(inv.xx) + skb_absf(inv.xy)) * skb_absf(scale_u), 1.f);
+	const float half_h = 0.5f * skb_maxf((skb_absf(inv.yx) + skb_absf(inv.yy)) * skb_absf(scale_v), 1.f);
+
+	assert(c->layers_count > 0);
+	assert(c->masks_count > 0);
+	skb_image_layer_t* layer = &c->layers[c->layers_count - 1];
+	skb_mask_t* mask = &c->masks[c->masks_count - 1];
+	const int32_t layer_stride = layer->stride;
+	const int32_t mask_stride = mask->stride;
+	const int32_t fill_w = mask->region.width;
+
+	for (int32_t y = mask->region.y; y < (mask->region.y + mask->region.height); y++) {
+		const float px = (float)mask->region.x + 0.5f;
+		const float py = (float)y + 0.5f;
+		float fx = px * inv.xx + py * inv.xy + inv.dx;
+		float fy = px * inv.yx + py * inv.yy + inv.dy;
+
+		const uint8_t* x_mask = mask->buffer + mask->region.x + (y * mask_stride);
+		skb_color_t* x_layer = layer->buffer + mask->region.x + (y * layer_stride);
+
+		for (int32_t x = 0; x < fill_w; x++) {
+			if (*x_mask > 0) {
+				const float u = (fx - top_left.x) * scale_u;
+				const float v = (fy - top_left.y) * scale_v;
+				const skb_color_t col = skb__sample_image_box(image, u, v, half_w, half_h);
+				*x_layer = skb_color_blend_with_mask(*x_layer, col, *x_mask);
+			}
+			x_mask++;
+			x_layer++;
+			fx += inv.xx;
+			fy += inv.yx;
+		}
+	}
+}
+
 void skb_canvas_fill_radial_gradient(skb_canvas_t* c, skb_vec2_t p0, float r0, skb_vec2_t p1, float r1, skb_gradient_spread_t spread, const skb_color_stop_t* stops, int32_t stops_count)
 {
 	SKB_UNUSED(p0);

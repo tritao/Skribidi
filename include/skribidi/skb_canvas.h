@@ -217,6 +217,19 @@ SKB_API void skb_canvas_fill_solid_color(skb_canvas_t* c, skb_color_t color);
 SKB_API void skb_canvas_fill_linear_gradient(skb_canvas_t* c, skb_vec2_t p0, skb_vec2_t p1, skb_gradient_spread_t spread, const skb_color_stop_t* stops, int32_t stops_count);
 
 /**
+ * Applies an image using the topmost mask over the topmost image layer.
+ * The image spans the axis-aligned rectangle from top_left to bottom_right in the current transform's space;
+ * either corner may be the smaller, which mirrors the image. Each pixel averages the image texels its footprint
+ * covers, so a strongly reduced image stays smooth.
+ * Any pending masks are rasterized using skb_canvas_fill_mask() before applying the paint.
+ * @param c canvas to draw to
+ * @param image premultiplied RGBA image (bpp 4)
+ * @param top_left where the image's first pixel's corner lands
+ * @param bottom_right where the image's last pixel's far corner lands
+ */
+SKB_API void skb_canvas_fill_image(skb_canvas_t* c, const skb_image_t* image, skb_vec2_t top_left, skb_vec2_t bottom_right);
+
+/**
  * Applies radial gradient using the topmost mask over the topmost image layer.
  * Any pending masks are rasterized using skb_canvas_fill_mask() before applying the paint.
  * Note: does not yet support the full spec.
