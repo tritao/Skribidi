@@ -3526,8 +3526,6 @@ static void skb__init_text_props(skb_temp_alloc_t* temp_alloc, const char* lang,
 	if (!text_count)
 		return;
 
-	char* breaks = SKB_TEMP_ALLOC(temp_alloc, char, text_count);
-
 	if (skb__is_pure_printable_ascii(text, text_count)) {
 		// Exact UAX #29 grapheme breaks (every printable ASCII char is a break) and Unicode general
 		// category flags (space is separator, ASCII P* codepoints are punctuation, no control chars).
@@ -3552,8 +3550,31 @@ static void skb__init_text_props(skb_temp_alloc_t* temp_alloc, const char* lang,
 		};
 		_Static_assert(sizeof(k_ascii_props) == 95, "ASCII property table covers 0x20..0x7E");
 
-		for (int32_t i = 0; i < text_count; i++)
-			text_props[i].flags |= k_ascii_props[text[i] - 0x20u];
+		bool is_alnum_space_only = true;
+		for (int32_t i = 0; i < text_count; i++) {
+			const uint32_t c = text[i];
+			text_props[i].flags |= k_ascii_props[c - 0x20u];
+			if (!((c == ' ') || ((c - '0') <= 9u) || (((c | 0x20u) - 'a') <= 25u)))
+				is_alnum_space_only = false;
+		}
+
+		if (is_alnum_space_only) {
+			// Exact UAX #29 word breaks (WB2, WB3d, WB5, WB8, WB9, WB10) and UAX #14 line breaks
+			// (LB7, LB23, LB25, LB28; leading space as WJ+SP -> IND_BRK after SP; trailing char INDETERMINATE).
+			for (int32_t i = 0; i < text_count - 1; i++) {
+				const bool cur_space = (text[i] == ' ');
+				const bool next_space = (text[i + 1] == ' ');
+				if (cur_space != next_space) {
+					text_props[i].flags |= SKB_TEXT_PROP_WORD_BREAK;
+					if (cur_space)
+						text_props[i].flags |= SKB_TEXT_PROP_ALLOW_LINE_BREAK;
+				}
+			}
+			text_props[text_count - 1].flags |= SKB_TEXT_PROP_WORD_BREAK;
+			return;
+		}
+
+		char* breaks = SKB_TEMP_ALLOC(temp_alloc, char, text_count);
 
 		set_wordbreaks_utf32(text, text_count, lang, breaks);
 		for (int32_t i = 0; i < text_count; i++) {
@@ -3572,6 +3593,8 @@ static void skb__init_text_props(skb_temp_alloc_t* temp_alloc, const char* lang,
 		SKB_TEMP_FREE(temp_alloc, breaks);
 		return;
 	}
+
+	char* breaks = SKB_TEMP_ALLOC(temp_alloc, char, text_count);
 
 	set_graphemebreaks_utf32(text, text_count, lang, breaks);
 	for (int i = 0; i < text_count; i++) {

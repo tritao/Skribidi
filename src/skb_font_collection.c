@@ -771,26 +771,73 @@ int32_t skb__match_fonts(
 	return results_count;
 }
 
+static inline uint32_t skb__font_match_cache_slot(
+	uint8_t script, uint8_t font_family,
+	skb_weight_t weight, skb_style_t style, skb_stretch_t stretch)
+{
+	uint32_t h = (uint32_t)script
+		^ ((uint32_t)font_family << 8)
+		^ ((uint32_t)weight << 16)
+		^ ((uint32_t)style << 22)
+		^ ((uint32_t)stretch << 25);
+	h *= 2654435761u;
+	return (h >> 27) & (SKB_FONT_MATCH_CACHE_SIZE - 1);
+}
+
 int32_t skb_font_collection_match_fonts(
 	skb_font_collection_t* font_collection,
 	const char* requested_lang, const uint8_t requested_script, uint8_t requested_font_family,
 	skb_weight_t requested_weight, skb_style_t requested_style, skb_stretch_t requested_stretch,
 	skb_font_handle_t* results, int32_t results_cap)
 {
-	int32_t results_count =  skb__match_fonts(
+	const bool cacheable = (!requested_lang || requested_lang[0] == '\0') && results && results_cap > 0;
+	skb__font_match_cache_entry_t* cache_entry = NULL;
+
+	if (cacheable) {
+		const uint32_t slot = skb__font_match_cache_slot(
+			requested_script, requested_font_family,
+			requested_weight, requested_style, requested_stretch);
+		cache_entry = &font_collection->match_cache[slot];
+		if (cache_entry->generation == font_collection->generation
+			&& cache_entry->script == requested_script
+			&& cache_entry->font_family == requested_font_family
+			&& cache_entry->weight == requested_weight
+			&& cache_entry->style == requested_style
+			&& cache_entry->stretch == requested_stretch
+			&& cache_entry->requested_cap == results_cap)
+		{
+			if (cache_entry->results_count > 0)
+				memcpy(results, cache_entry->results, sizeof(skb_font_handle_t) * cache_entry->results_count);
+			return cache_entry->results_count;
+		}
+	}
+
+	int32_t results_count = skb__match_fonts(
 		font_collection, requested_lang, requested_script, requested_font_family,
 		requested_weight, requested_style, requested_stretch, results, results_cap);
 
-	if (results_count != 0)
-		return results_count;
-
-	// No fonts found, signal callback and try again.
-	if (font_collection->fallback_func) {
+	if (results_count == 0 && font_collection->fallback_func) {
+		// No fonts found, signal callback and try again.
 		if (font_collection->fallback_func(font_collection, requested_lang, requested_script, requested_font_family, font_collection->fallback_context)) {
-			results_count =  skb__match_fonts(
+			results_count = skb__match_fonts(
 				font_collection, requested_lang, requested_script, requested_font_family,
 				requested_weight, requested_style, requested_stretch, results, results_cap);
 		}
+	}
+
+	if (cache_entry && results_count <= SKB_FONT_MATCH_CACHE_MAX_RESULTS
+		&& (results_count > 0 || !font_collection->fallback_func))
+	{
+		cache_entry->generation = font_collection->generation;
+		cache_entry->script = requested_script;
+		cache_entry->font_family = requested_font_family;
+		cache_entry->weight = requested_weight;
+		cache_entry->style = requested_style;
+		cache_entry->stretch = requested_stretch;
+		cache_entry->requested_cap = results_cap;
+		cache_entry->results_count = results_count;
+		if (results_count > 0)
+			memcpy(cache_entry->results, results, sizeof(skb_font_handle_t) * results_count);
 	}
 
 	return results_count;
