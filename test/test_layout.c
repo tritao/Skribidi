@@ -423,7 +423,8 @@ static int test_indexed_changed_wrap(void)
 		memset(text, 'b', 128); text[128] = 0;
 		skb_layout_t* original = skb_layout_create_utf8(temp, &params, text, -1, (skb_attribute_set_t){0});
 		ENSURE(original);
-		ENSURE(!skb_layout_create_ascii_edit(original, temp, 32, 33, "W", 1));
+		ENSURE(!skb_layout_create_ascii_edit(original, temp, 32, 33, "\xc3\xa9", 2));
+		ENSURE(!skb_layout_create_ascii_edit(original, temp, 32, 33, "\n", 1));
 		const skb__shape_block_t* prefix = original->shape_block;
 		skb_layout_t* edited = skb_layout_create_ascii_edit(original, temp, 32, 33, "wwwwwwww", 8);
 		ENSURE(edited);
@@ -469,8 +470,24 @@ static int test_incremental_row_work(void)
 	char text[4113]; memset(text, 'b', 4096); text[4096] = 0; text[260] = 'w';
 	skb_layout_t* original = skb_layout_create_utf8(temp, &params, text, -1, (skb_attribute_set_t){0});
 	ENSURE(original);
-	skb_layout_t* edited = skb_layout_create_ascii_edit(original, temp, 256, 264, "wbbb bbb", 8);
-	ENSURE(!edited); // Whitespace remains outside the guarded ASCII contract.
+	skb_layout_t* edited = skb_layout_create_ascii_edit(original, temp, 256, 264, "wbbb\nbbb", 8);
+	ENSURE(!edited); // Control characters remain outside the guarded ASCII contract.
+	// Printable ASCII with spaces is supported and matches a fresh layout exactly.
+	skb_layout_t* spaced = skb_layout_create_ascii_edit(original, temp, 256, 264, "wbbb bbb", 8);
+	ENSURE(spaced && !spaced->ascii_no_line_breaks);
+	{
+		char spaced_text[4113];
+		memcpy(spaced_text, text, 4097);
+		memcpy(spaced_text + 256, "wbbb bbb", 8);
+		skb_layout_t* spaced_fresh = skb_layout_create_utf8(temp, &params, spaced_text, -1, (skb_attribute_set_t){0});
+		ENSURE(spaced_fresh && spaced->lines_count == spaced_fresh->lines_count);
+		for (int i = 0; i < 4096; ++i) {
+			const skb_glyph_t a = skb_layout_get_glyph_at(spaced, i), b = skb_layout_get_glyph_at(spaced_fresh, i);
+			ENSURE(a.gid == b.gid && fabsf(a.offset_x - b.offset_x) < .001f && fabsf(a.offset_y - b.offset_y) < .001f);
+		}
+		skb_layout_destroy(spaced_fresh);
+	}
+	skb_layout_destroy(spaced);
 	edited = skb_layout_create_ascii_edit(original, temp, 256, 264, "wbbbbbbb", 8);
 	ENSURE(edited);
 	// The equal-length exchange recovers the unchanged suffix boundary.
@@ -507,7 +524,20 @@ static int test_incremental_row_work(void)
 	}
 	skb_layout_destroy(tail); skb_layout_destroy(tail_fresh);
 	ENSURE(original->ascii_shape_valid && original->ascii_rows_valid);
-	skb_layout_set_utf8(original, temp, &params, "UPPERCASE", -1, (skb_attribute_set_t){0});
+	skb_layout_set_utf8(original, temp, &params, "UPPERCASE $19.99", -1, (skb_attribute_set_t){0});
+	ENSURE(original->ascii_shape_valid && original->ascii_rows_valid && !original->ascii_no_line_breaks);
+	{
+		skb_layout_t* edited_ascii = skb_layout_create_ascii_edit(original, temp, 10, 16, "#00802", 6);
+		skb_layout_t* fresh_ascii = skb_layout_create_utf8(temp, &params, "UPPERCASE #00802", -1, (skb_attribute_set_t){0});
+		ENSURE(edited_ascii && fresh_ascii && edited_ascii->lines_count == fresh_ascii->lines_count);
+		for (int i = 0; i < fresh_ascii->text_count; ++i) {
+			const skb_glyph_t a = skb_layout_get_glyph_at(edited_ascii, i), b = skb_layout_get_glyph_at(fresh_ascii, i);
+			ENSURE(a.gid == b.gid && fabsf(a.offset_x - b.offset_x) < .001f && fabsf(a.offset_y - b.offset_y) < .001f);
+		}
+		skb_layout_destroy(edited_ascii);
+		skb_layout_destroy(fresh_ascii);
+	}
+	skb_layout_set_utf8(original, temp, &params, "LINE1\nLINE2", -1, (skb_attribute_set_t){0});
 	ENSURE(!original->ascii_shape_valid && !original->ascii_rows_valid);
 	ENSURE(!skb_layout_create_ascii_edit(original, temp, 0, 1, "b", 1));
 	skb_layout_destroy(original); skb_layout_destroy(edited); skb_layout_destroy(fresh);

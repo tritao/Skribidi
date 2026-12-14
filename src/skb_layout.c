@@ -29,6 +29,23 @@
 #define SB_SCRIPT_COMMON SBScriptZYYY
 #define SB_SCRIPT_INHERITED SBScriptZINH
 
+#if defined(__EMSCRIPTEN__)
+#define SKB_THREAD_LOCAL
+#elif defined(_MSC_VER)
+#define SKB_THREAD_LOCAL __declspec(thread)
+#else
+#define SKB_THREAD_LOCAL _Thread_local
+#endif
+
+static bool skb__is_pure_printable_ascii(const uint32_t* text, int32_t text_count)
+{
+	for (int32_t i = 0; i < text_count; i++) {
+		if (text[i] < 0x20u || text[i] > 0x7Eu)
+			return false;
+	}
+	return true;
+}
+
 // Struct used to pass temporary state during layout.
 typedef struct skb__layout_build_context_t {
 	uint8_t* emoji_types_buffer;
@@ -43,6 +60,7 @@ typedef struct skb__layout_build_context_t {
 
 static void skb__materialize_shape_for_reflow(skb_layout_t* layout, bool positions);
 static bool skb__verify_ascii_shape(const skb_layout_t* layout);
+static bool skb__verify_ascii_no_line_breaks(const skb_layout_t* layout);
 static bool skb__verify_indexed_ascii_rows(const skb_layout_t* layout);
 
 static void skb__release_row_block(skb__row_block_t* block)
@@ -203,6 +221,7 @@ static void skb__retain_flat_shape(skb_layout_t* layout)
 	layout->shape_block = block;
 	layout->ascii_shape_valid = skb__verify_ascii_shape(layout);
 	layout->ascii_rows_valid = layout->ascii_shape_valid && skb__verify_indexed_ascii_rows(layout);
+	layout->ascii_no_line_breaks = layout->ascii_shape_valid && skb__verify_ascii_no_line_breaks(layout);
 	skb__retain_flat_rows(layout);
 }
 
@@ -542,6 +561,207 @@ static int skb__bidi_run_cmp(const void* a, const void* b)
 	return (int)run_a->offset - (int)run_b->offset;
 }
 
+static void skb__itemize_text_run(
+	skb_layout_t* layout,
+	skb_range_t text_range,
+	int32_t content_run_idx,
+	skb_attribute_set_t content_run_attributes,
+	uint8_t script,
+	skb_text_direction_t bidi_direction,
+	uint8_t bidi_level,
+	bool has_emoji)
+{
+	const uint8_t font_family = has_emoji ? SKB_FONT_FAMILY_EMOJI : skb_attributes_get_font_family(content_run_attributes, layout->params.attribute_collection);
+	const skb_weight_t font_weight = skb_attributes_get_font_weight(content_run_attributes, layout->params.attribute_collection);
+	const skb_style_t font_style = skb_attributes_get_font_style(content_run_attributes, layout->params.attribute_collection);
+	const skb_stretch_t font_stretch = skb_attributes_get_font_stretch(content_run_attributes, layout->params.attribute_collection);
+	const char* lang = skb_attributes_get_lang(content_run_attributes, layout->params.attribute_collection);
+	const hb_language_t run_lang = hb_language_from_string(lang, -1);
+
+	skb_font_handle_t fonts[32];
+	int32_t fonts_count = skb_font_collection_match_fonts(
+		layout->params.font_collection, hb_language_to_string(run_lang), script, font_family,
+		font_weight, font_style, font_stretch,
+		fonts, SKB_COUNTOF(fonts));
+
+	if (fonts_count == 0) {
+		// If not fonts found, try the font family's default font.
+		fonts[0] = skb_font_collection_get_default_font(layout->params.font_collection, font_family);
+		if (!fonts[0] && layout->params.font_collection->codepoint_fallback_func) {
+			for (int32_t j = text_range.start; j < text_range.end && !fonts[0]; ++j) {
+				const uint32_t codepoint = layout->text_props[j].flags & SKB_TEXT_PROP_CONTROL ? 32 : layout->text[j];
+				const skb_font_handle_t resolved = layout->params.font_collection->codepoint_fallback_func(
+					layout->params.font_collection, hb_language_to_string(run_lang), codepoint,
+					font_family, layout->params.font_collection->codepoint_fallback_context);
+				if (skb_font_collection_font_has_codepoint(layout->params.font_collection, resolved, codepoint))
+					fonts[0] = resolved;
+			}
+		}
+		// If still not found, there's nothing we can do, so continue to next run.
+		if (!fonts[0])
+			return;
+		fonts_count++;
+	}
+
+	// Split run based on which font can be used.
+	int32_t font_run_start = text_range.start;
+	skb_font_handle_t cur_font_handle = 0;
+	bool coverage_fallback_requested = false;
+
+	for (int32_t j = text_range.start; j < text_range.end; j++) {
+		// Treat control characters are space for font selection, since fonts dont have glyphs for control chars.
+		// Missing glyph would break runs, and cause missing glyphs. During rendering we do treat control chars as spaces too.
+		const uint32_t codepoint = layout->text_props[j].flags & SKB_TEXT_PROP_CONTROL ? 32 : layout->text[j];
+		skb_font_handle_t font_handle = cur_font_handle;
+		// A symbol fallback must not take over later ordinary text just
+		// because it also covers Latin. Reconsider font preference at
+		// grapheme boundaries, without splitting a combining sequence
+		// that only the current fallback can render in full.
+		const bool grapheme_start = j == text_range.start || (layout->text_props[j - 1].flags & SKB_TEXT_PROP_GRAPHEME_BREAK);
+		const bool current_covers = skb_font_collection_font_has_codepoint(layout->params.font_collection, cur_font_handle, codepoint);
+		if (grapheme_start || !current_covers) {
+			for (int32_t k = 0; k < fonts_count; k++) {
+				if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, fonts[k], codepoint))
+					continue;
+				bool covers_grapheme = true;
+				if (grapheme_start && current_covers && fonts[k] != cur_font_handle) {
+					for (int32_t mark = j + 1; mark < text_range.end && !(layout->text_props[mark - 1].flags & SKB_TEXT_PROP_GRAPHEME_BREAK); mark++) {
+						const uint32_t next = layout->text_props[mark].flags & SKB_TEXT_PROP_CONTROL ? 32 : layout->text[mark];
+						if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, fonts[k], next)) {
+							covers_grapheme = false;
+							break;
+						}
+					}
+				}
+				if (covers_grapheme) {
+					font_handle = fonts[k];
+					break;
+				}
+			}
+		}
+		// Script coverage does not imply coverage of every character (e.g. Hangul
+		// Jamo versus syllables). Resolve an on-demand fallback for missing glyphs.
+		if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, font_handle, codepoint)
+			&& !coverage_fallback_requested && layout->params.font_collection->fallback_func) {
+			coverage_fallback_requested = true;
+			if (layout->params.font_collection->fallback_func(layout->params.font_collection,
+				hb_language_to_string(run_lang), script, font_family, layout->params.font_collection->fallback_context)) {
+				int32_t refreshed_count = skb_font_collection_match_fonts(layout->params.font_collection,
+					hb_language_to_string(run_lang), script, font_family, font_weight, font_style, font_stretch,
+					fonts, SKB_COUNTOF(fonts));
+				if (refreshed_count > 0) fonts_count = refreshed_count;
+				for (int32_t k = 0; k < fonts_count; k++) {
+					if (skb_font_collection_font_has_codepoint(layout->params.font_collection, fonts[k], codepoint)) {
+						font_handle = fonts[k];
+						break;
+					}
+				}
+			}
+		}
+		if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, font_handle, codepoint)
+			&& layout->params.font_collection->codepoint_fallback_func) {
+			const skb_font_handle_t resolved = layout->params.font_collection->codepoint_fallback_func(
+				layout->params.font_collection, hb_language_to_string(run_lang), codepoint,
+				font_family, layout->params.font_collection->codepoint_fallback_context);
+			if (skb_font_collection_font_has_codepoint(layout->params.font_collection, resolved, codepoint))
+				font_handle = resolved;
+		}
+		// If no font supports the codepoint, arbitrarily pick the first one, so that we get at least invalid glyphs as output.
+		if (!font_handle)
+			font_handle = fonts[0];
+
+		if (font_handle && font_handle != cur_font_handle) {
+			// Close the run so far.
+			if (j > font_run_start) {
+				SKB_ARRAY_RESERVE(layout->shaping_runs, layout->shaping_runs_count + 1);
+				skb__shaping_run_t* shaping_run = &layout->shaping_runs[layout->shaping_runs_count++];
+				SKB_ZERO_STRUCT(shaping_run);
+				shaping_run->script = script;
+				shaping_run->text_range.start = font_run_start;
+				shaping_run->text_range.end = j;
+				shaping_run->direction = (uint8_t)bidi_direction;
+				shaping_run->is_emoji = has_emoji;
+				shaping_run->content_run_idx = content_run_idx;
+				shaping_run->font_handle = cur_font_handle;
+				shaping_run->bidi_level = bidi_level;
+			}
+
+			font_run_start = j;
+			cur_font_handle = font_handle;
+		}
+	}
+
+	// Close last run.
+	if (cur_font_handle) {
+		if (text_range.end > font_run_start) {
+			SKB_ARRAY_RESERVE(layout->shaping_runs, layout->shaping_runs_count + 1);
+			skb__shaping_run_t* shaping_run = &layout->shaping_runs[layout->shaping_runs_count++];
+			SKB_ZERO_STRUCT(shaping_run);
+			shaping_run->script = script;
+			shaping_run->text_range.start = font_run_start;
+			shaping_run->text_range.end = text_range.end;
+			shaping_run->direction = (uint8_t)bidi_direction;
+			shaping_run->is_emoji = has_emoji;
+			shaping_run->content_run_idx = content_run_idx;
+			shaping_run->font_handle = cur_font_handle;
+			shaping_run->bidi_level = bidi_level;
+		}
+	}
+}
+
+static void skb__itemize_bidi_run(
+	skb__layout_build_context_t* build_context,
+	skb_layout_t* layout,
+	skb_range_t bidi_range,
+	skb_text_direction_t bidi_direction,
+	uint8_t bidi_level,
+	bool is_pure_ascii)
+{
+	// Split bidi runs at shaping style span boundaries.
+	skb__text_style_run_iter_t style_iter = skb__text_style_run_iter_make(bidi_range, layout->content_runs, layout->content_runs_count);
+
+	skb_range_t style_range = {0};
+	int32_t content_run_idx = 0;
+	while (skb__text_style_run_iter_next(&style_iter, &style_range, &content_run_idx)) {
+		const skb__content_run_t* content_run = &layout->content_runs[content_run_idx];
+		const skb_attribute_set_t content_run_attributes = skb__get_run_attributes(layout, content_run->attributes_range);
+
+		if (content_run->type == SKB_CONTENT_RUN_OBJECT || content_run->type == SKB_CONTENT_RUN_ICON) {
+			// Object or icon run.
+			SKB_ARRAY_RESERVE(layout->shaping_runs, layout->shaping_runs_count + 1);
+			skb__shaping_run_t* shaping_run = &layout->shaping_runs[layout->shaping_runs_count++];
+			SKB_ZERO_STRUCT(shaping_run);
+			shaping_run->script = layout->text_props[style_range.start].script;
+			shaping_run->text_range = style_range;
+			shaping_run->direction = (uint8_t)bidi_direction;
+			shaping_run->is_emoji = false;
+			shaping_run->content_run_idx = content_run_idx;
+			shaping_run->font_handle = 0;
+			shaping_run->bidi_level = bidi_level;
+		} else if (is_pure_ascii) {
+			skb__itemize_text_run(layout, style_range, content_run_idx, content_run_attributes, SBScriptLATN, bidi_direction, bidi_level, false);
+		} else {
+			// Text
+
+			// Split the style run into runs of same script.
+			skb__script_run_iter_t script_iter = skb__script_run_iter_make(style_range, layout->text_props);
+
+			skb_range_t script_range = {0};
+			uint8_t script = 0;
+
+			while (skb__script_run_iter_next(&script_iter, &script_range, &script)) {
+				// Split script range into sequences of emojis or text.
+				skb_emoji_run_iterator_t emoji_iter = skb_emoji_run_iterator_make(script_range, layout->text, build_context->emoji_types_buffer);
+				skb_range_t text_range = {0};
+				bool has_emoji = false;
+				while (skb_emoji_run_iterator_next(&emoji_iter, &text_range, &has_emoji)) {
+					skb__itemize_text_run(layout, text_range, content_run_idx, content_run_attributes, script, bidi_direction, bidi_level, has_emoji);
+				}
+			}
+		}
+	}
+}
+
 static void skb__itemize(skb__layout_build_context_t* build_context, skb_layout_t* layout)
 {
 	const skb_text_direction_t base_direction = skb_attributes_get_text_base_direction(layout->params.layout_attributes, layout->params.attribute_collection);
@@ -549,6 +769,18 @@ static void skb__itemize(skb__layout_build_context_t* build_context, skb_layout_
 	if (!layout->text_count) {
 		// Make sure we update resolved direction even if there's no text.
 		layout->resolved_direction = (base_direction == SKB_DIRECTION_RTL) ? SKB_DIRECTION_RTL : SKB_DIRECTION_LTR;
+		return;
+	}
+
+	// Fast path for pure printable ASCII (0x20..0x7E) with non-RTL base direction:
+	// every codepoint resolves to Latin script, LTR direction, and non-emoji.
+	if (base_direction != SKB_DIRECTION_RTL && skb__is_pure_printable_ascii(layout->text, layout->text_count)) {
+		layout->resolved_direction = SKB_DIRECTION_LTR;
+		for (int32_t i = 0; i < layout->text_count; i++)
+			layout->text_props[i].script = SBScriptLATN;
+		build_context->emoji_types_buffer = NULL;
+		const skb_range_t bidi_range = { .start = 0, .end = layout->text_count };
+		skb__itemize_bidi_run(build_context, layout, bidi_range, SKB_DIRECTION_LTR, 0, true);
 		return;
 	}
 
@@ -619,184 +851,8 @@ static void skb__itemize(skb__layout_build_context_t* build_context, skb_layout_
 			const skb_range_t bidi_range = { .start = (int32_t)bidi_run->offset, .end = (int32_t)(bidi_run->offset + bidi_run->length) };
 			const skb_text_direction_t bidi_direction = (bidi_run->level & 1) ? SKB_DIRECTION_RTL : SKB_DIRECTION_LTR;
 
-			// Split bidi runs at shaping style span boundaries.
-			skb__text_style_run_iter_t style_iter = skb__text_style_run_iter_make(bidi_range, layout->content_runs, layout->content_runs_count);
-
-			skb_range_t style_range = {0};
-			int32_t content_run_idx = 0;
-			while (skb__text_style_run_iter_next(&style_iter, &style_range, &content_run_idx)) {
-				const skb__content_run_t* content_run = &layout->content_runs[content_run_idx];
-				const skb_attribute_set_t content_run_attributes = skb__get_run_attributes(layout, content_run->attributes_range);
-
-				if (content_run->type == SKB_CONTENT_RUN_OBJECT || content_run->type == SKB_CONTENT_RUN_ICON) {
-					// Object or icon run.
-					SKB_ARRAY_RESERVE(layout->shaping_runs, layout->shaping_runs_count + 1);
-					skb__shaping_run_t* shaping_run = &layout->shaping_runs[layout->shaping_runs_count++];
-					SKB_ZERO_STRUCT(shaping_run);
-					shaping_run->script = layout->text_props[style_range.start].script;
-					shaping_run->text_range = style_range;
-					shaping_run->direction = (uint8_t)bidi_direction;
-					shaping_run->is_emoji = false;
-					shaping_run->content_run_idx = content_run_idx;
-					shaping_run->font_handle = 0;
-					shaping_run->bidi_level = bidi_run->level;
-				} else {
-					// Text
-
-					// Split the style run into runs of same script.
-					skb__script_run_iter_t script_iter = skb__script_run_iter_make(style_range, layout->text_props);
-
-					skb_range_t script_range = {0};
-					uint8_t script = 0;
-
-					while (skb__script_run_iter_next(&script_iter, &script_range, &script)) {
-						// Split script range into sequences of emojis or text.
-						skb_emoji_run_iterator_t emoji_iter = skb_emoji_run_iterator_make(script_range, layout->text, build_context->emoji_types_buffer);
-						skb_range_t text_range = {0};
-						bool has_emoji = false;
-						while (skb_emoji_run_iterator_next(&emoji_iter, &text_range, &has_emoji)) {
-
-							const uint8_t font_family = has_emoji ? SKB_FONT_FAMILY_EMOJI : skb_attributes_get_font_family(content_run_attributes, layout->params.attribute_collection);
-							const skb_weight_t font_weight = skb_attributes_get_font_weight(content_run_attributes, layout->params.attribute_collection);
-							const skb_style_t font_style = skb_attributes_get_font_style(content_run_attributes, layout->params.attribute_collection);
-							const skb_stretch_t font_stretch = skb_attributes_get_font_stretch(content_run_attributes, layout->params.attribute_collection);
-							const char* lang = skb_attributes_get_lang(content_run_attributes, layout->params.attribute_collection);
-							const hb_language_t run_lang = hb_language_from_string(lang, -1);
-
-							skb_font_handle_t fonts[32];
-							int32_t fonts_count = skb_font_collection_match_fonts(
-								layout->params.font_collection, hb_language_to_string(run_lang), script, font_family,
-								font_weight, font_style, font_stretch,
-								fonts, SKB_COUNTOF(fonts));
-
-							if (fonts_count == 0) {
-								// If not fonts found, try the font family's default font.
-								fonts[0] = skb_font_collection_get_default_font(layout->params.font_collection, font_family);
-								if (!fonts[0] && layout->params.font_collection->codepoint_fallback_func) {
-									for (int32_t j = text_range.start; j < text_range.end && !fonts[0]; ++j) {
-										const uint32_t codepoint = layout->text_props[j].flags & SKB_TEXT_PROP_CONTROL ? 32 : layout->text[j];
-										const skb_font_handle_t resolved = layout->params.font_collection->codepoint_fallback_func(
-											layout->params.font_collection, hb_language_to_string(run_lang), codepoint,
-											font_family, layout->params.font_collection->codepoint_fallback_context);
-										if (skb_font_collection_font_has_codepoint(layout->params.font_collection, resolved, codepoint))
-											fonts[0] = resolved;
-									}
-								}
-								// If still not found, there's nothing we can do, so continue to next run.
-								if (!fonts[0])
-									continue;
-								fonts_count++;
-							}
-
-							// Split run based on which font can be used.
-							int32_t font_run_start = text_range.start;
-							skb_font_handle_t cur_font_handle = 0;
-							bool coverage_fallback_requested = false;
-
-							for (int32_t j = text_range.start; j < text_range.end; j++) {
-								// Treat control characters are space for font selection, since fonts dont have glyphs for control chars.
-								// Missing glyph would break runs, and cause missing glyphs. During rendering we do treat control chars as spaces too.
-								const uint32_t codepoint = layout->text_props[j].flags & SKB_TEXT_PROP_CONTROL ? 32 : layout->text[j];
-								skb_font_handle_t font_handle = cur_font_handle;
-								// A symbol fallback must not take over later ordinary text just
-								// because it also covers Latin. Reconsider font preference at
-								// grapheme boundaries, without splitting a combining sequence
-								// that only the current fallback can render in full.
-								const bool grapheme_start = j == text_range.start || (layout->text_props[j - 1].flags & SKB_TEXT_PROP_GRAPHEME_BREAK);
-								const bool current_covers = skb_font_collection_font_has_codepoint(layout->params.font_collection, cur_font_handle, codepoint);
-								if (grapheme_start || !current_covers) {
-									for (int32_t k = 0; k < fonts_count; k++) {
-										if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, fonts[k], codepoint))
-											continue;
-										bool covers_grapheme = true;
-										if (grapheme_start && current_covers && fonts[k] != cur_font_handle) {
-											for (int32_t mark = j + 1; mark < text_range.end && !(layout->text_props[mark - 1].flags & SKB_TEXT_PROP_GRAPHEME_BREAK); mark++) {
-												const uint32_t next = layout->text_props[mark].flags & SKB_TEXT_PROP_CONTROL ? 32 : layout->text[mark];
-												if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, fonts[k], next)) {
-													covers_grapheme = false;
-													break;
-												}
-											}
-										}
-										if (covers_grapheme) {
-											font_handle = fonts[k];
-											break;
-										}
-									}
-								}
-								// Script coverage does not imply coverage of every character (e.g. Hangul
-								// Jamo versus syllables). Resolve an on-demand fallback for missing glyphs.
-								if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, font_handle, codepoint)
-									&& !coverage_fallback_requested && layout->params.font_collection->fallback_func) {
-									coverage_fallback_requested = true;
-									if (layout->params.font_collection->fallback_func(layout->params.font_collection,
-										hb_language_to_string(run_lang), script, font_family, layout->params.font_collection->fallback_context)) {
-										int32_t refreshed_count = skb_font_collection_match_fonts(layout->params.font_collection,
-											hb_language_to_string(run_lang), script, font_family, font_weight, font_style, font_stretch,
-											fonts, SKB_COUNTOF(fonts));
-										if (refreshed_count > 0) fonts_count = refreshed_count;
-										for (int32_t k = 0; k < fonts_count; k++) {
-											if (skb_font_collection_font_has_codepoint(layout->params.font_collection, fonts[k], codepoint)) {
-												font_handle = fonts[k];
-												break;
-											}
-										}
-									}
-								}
-								if (!skb_font_collection_font_has_codepoint(layout->params.font_collection, font_handle, codepoint)
-									&& layout->params.font_collection->codepoint_fallback_func) {
-									const skb_font_handle_t resolved = layout->params.font_collection->codepoint_fallback_func(
-										layout->params.font_collection, hb_language_to_string(run_lang), codepoint,
-										font_family, layout->params.font_collection->codepoint_fallback_context);
-									if (skb_font_collection_font_has_codepoint(layout->params.font_collection, resolved, codepoint))
-										font_handle = resolved;
-								}
-								// If no font supports the codepoint, arbitrarily pick the first one, so that we get at least invalid glyphs as output.
-								if (!font_handle)
-									font_handle = fonts[0];
-
-								if (font_handle && font_handle != cur_font_handle) {
-									// Close the run so far.
-									if (j > font_run_start) {
-										SKB_ARRAY_RESERVE(layout->shaping_runs, layout->shaping_runs_count + 1);
-										skb__shaping_run_t* shaping_run = &layout->shaping_runs[layout->shaping_runs_count++];
-										SKB_ZERO_STRUCT(shaping_run);
-										shaping_run->script = script;
-										shaping_run->text_range.start = font_run_start;
-										shaping_run->text_range.end = j;
-										shaping_run->direction = (uint8_t)bidi_direction;
-										shaping_run->is_emoji = has_emoji;
-										shaping_run->content_run_idx = content_run_idx;
-										shaping_run->font_handle = cur_font_handle;
-										shaping_run->bidi_level = bidi_run->level;
-									}
-
-									font_run_start = j;
-									cur_font_handle = font_handle;
-								}
-							}
-
-							// Close last run.
-							if (cur_font_handle) {
-								if (text_range.end > font_run_start) {
-									SKB_ARRAY_RESERVE(layout->shaping_runs, layout->shaping_runs_count + 1);
-									skb__shaping_run_t* shaping_run = &layout->shaping_runs[layout->shaping_runs_count++];
-									SKB_ZERO_STRUCT(shaping_run);
-									shaping_run->script = script;
-									shaping_run->text_range.start = font_run_start;
-									shaping_run->text_range.end = text_range.end;
-									shaping_run->direction = (uint8_t)bidi_direction;
-									shaping_run->is_emoji = has_emoji;
-									shaping_run->content_run_idx = content_run_idx;
-									shaping_run->font_handle = cur_font_handle;
-									shaping_run->bidi_level = bidi_run->level;
-								}
-							}
-						}
-					}
-				}
-			}
- 		}
+			skb__itemize_bidi_run(build_context, layout, bidi_range, bidi_direction, bidi_run->level, false);
+		}
 
 		SBLineRelease(bidi_line);
 		SBParagraphRelease(bidi_paragraph);
@@ -3072,6 +3128,18 @@ static void skb__apply_lang_based_word_breaks(const skb__layout_build_context_t*
 	(void)build_context;
 	(void)layout;
 #else
+	// Language based word breaks apply only to Japanese, Han, and Thai scripts.
+	bool needs_lang_breaks = false;
+	for (int32_t i = 0; i < layout->shaping_runs_count; ++i) {
+		const uint8_t script = layout->shaping_runs[i].script;
+		if (skb__is_japanese_script(script) || script == SBScriptHANI || script == SBScriptTHAI) {
+			needs_lang_breaks = true;
+			break;
+		}
+	}
+	if (!needs_lang_breaks)
+		return;
+
 	// Language based word breaks. These are applied only to specific sections of script.
 	const hb_language_t lang_ja = hb_language_from_string("ja", 2);
 	const hb_language_t lang_zh_hant = hb_language_from_string("zh-hant", 7);
@@ -3158,7 +3226,8 @@ static void skb__build_layout(skb__layout_build_context_t* build_context, skb_la
 	layout->clusters_count = 0;
 	layout->glyphs_count = 0;
 
-	hb_buffer_t* buffer = hb_buffer_create();
+	static SKB_THREAD_LOCAL hb_buffer_t* s_hb_buffer = NULL;
+	hb_buffer_t* buffer = s_hb_buffer;
 
 	skb_attribute_inline_padding_t prev_inline_padding = {0};
 
@@ -3190,6 +3259,10 @@ static void skb__build_layout(skb__layout_build_context_t* build_context, skb_la
 			shaping_run->cluster_range.end = layout->clusters_count;
 
 		} else {
+			if (!buffer) {
+				s_hb_buffer = hb_buffer_create();
+				buffer = s_hb_buffer;
+			}
 			hb_buffer_clear_contents(buffer);
 			skb__shape_run(build_context, layout, shaping_run, content_run, buffer, &shaping_run->font_handle, 1, 0);
 
@@ -3197,22 +3270,24 @@ static void skb__build_layout(skb__layout_build_context_t* build_context, skb_la
 			const float letter_spacing = skb_attributes_get_letter_spacing(content_run_attributes, layout->params.attribute_collection);
 			const float word_spacing = skb_attributes_get_word_spacing(content_run_attributes, layout->params.attribute_collection);
 
-			for (int32_t ci = shaping_run->cluster_range.start; ci < shaping_run->cluster_range.end; ci++) {
-				const skb_cluster_t* cluster = &layout->clusters[ci];
+			if (letter_spacing != 0.f || word_spacing != 0.f) {
+				for (int32_t ci = shaping_run->cluster_range.start; ci < shaping_run->cluster_range.end; ci++) {
+					const skb_cluster_t* cluster = &layout->clusters[ci];
 
-				// Apply spacing at the end of a glyph cluster.
-				skb_glyph_t* glyph = &layout->glyphs[cluster->glyphs_offset + cluster->glyphs_count - 1];
-				const skb_text_property_t text_props = layout->text_props[cluster->text_offset + cluster->text_count - 1];
+					// Apply spacing at the end of a glyph cluster.
+					skb_glyph_t* glyph = &layout->glyphs[cluster->glyphs_offset + cluster->glyphs_count - 1];
+					const skb_text_property_t text_props = layout->text_props[cluster->text_offset + cluster->text_count - 1];
 
-				// Apply letter spacing for each grapheme.
-				if (text_props.flags & SKB_TEXT_PROP_GRAPHEME_BREAK) {
-					if ((text_props.flags & SKB_TEXT_PROP_WHITESPACE) || skb__allow_letter_spacing(text_props.script))
-						glyph->advance_x += letter_spacing;
+					// Apply letter spacing for each grapheme.
+					if (text_props.flags & SKB_TEXT_PROP_GRAPHEME_BREAK) {
+						if ((text_props.flags & SKB_TEXT_PROP_WHITESPACE) || skb__allow_letter_spacing(text_props.script))
+							glyph->advance_x += letter_spacing;
+					}
+
+					// Apply word spacing for each white space.
+					if (text_props.flags & SKB_TEXT_PROP_WHITESPACE)
+						glyph->advance_x += word_spacing;
 				}
-
-				// Apply word spacing for each white space.
-				if (text_props.flags & SKB_TEXT_PROP_WHITESPACE)
-					glyph->advance_x += word_spacing;
 			}
 		}
 
@@ -3237,7 +3312,6 @@ static void skb__build_layout(skb__layout_build_context_t* build_context, skb_la
 
 		prev_inline_padding = inline_padding;
 	}
-	hb_buffer_destroy(buffer);
 
 	layout->shaped_glyphs_count = 0;
 	layout->shaped_clusters_count = 0;
@@ -3252,7 +3326,8 @@ static void skb__build_layout(skb__layout_build_context_t* build_context, skb_la
 	skb__layout_lines(build_context, layout);
 
 	// There are freed in the order they are allocated so that the allocations get unwound.
-	SKB_TEMP_FREE(build_context->temp_alloc, build_context->emoji_types_buffer);
+	if (build_context->emoji_types_buffer)
+		SKB_TEMP_FREE(build_context->temp_alloc, build_context->emoji_types_buffer);
 }
 
 
@@ -3371,7 +3446,7 @@ void skb_layout_set_utf32(skb_layout_t* layout, skb_temp_alloc_t* temp_alloc, co
 void skb_layout_reset(skb_layout_t* layout)
 {
 	assert(layout);
-	layout->ascii_shape_valid = layout->ascii_rows_valid = false;
+	layout->ascii_shape_valid = layout->ascii_rows_valid = layout->ascii_no_line_breaks = false;
 	layout->reflow_measured_clusters = 0;
 	layout->reflowed_rows = layout->reused_prefix_rows = layout->reused_suffix_rows = 0;
 	skb__detach_shape(layout, true);
@@ -3452,6 +3527,51 @@ static void skb__init_text_props(skb_temp_alloc_t* temp_alloc, const char* lang,
 		return;
 
 	char* breaks = SKB_TEMP_ALLOC(temp_alloc, char, text_count);
+
+	if (skb__is_pure_printable_ascii(text, text_count)) {
+		// Exact UAX #29 grapheme breaks (every printable ASCII char is a break) and Unicode general
+		// category flags (space is separator, ASCII P* codepoints are punctuation, no control chars).
+		enum {
+			G = SKB_TEXT_PROP_GRAPHEME_BREAK,
+			GW = SKB_TEXT_PROP_GRAPHEME_BREAK | SKB_TEXT_PROP_WHITESPACE,
+			GP = SKB_TEXT_PROP_GRAPHEME_BREAK | SKB_TEXT_PROP_PUNCTUATION,
+		};
+		static const uint8_t k_ascii_props[95] = {
+			/* 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . / */
+			GW, GP, GP, GP, G, GP, GP, GP, GP, GP, GP, G, GP, GP, GP, GP,
+			/* 0x30..0x3F: 0-9 : ; < = > ? */
+			G, G, G, G, G, G, G, G, G, G, GP, GP, G, G, G, GP,
+			/* 0x40..0x4F: @ A-O */
+			GP, G, G, G, G, G, G, G, G, G, G, G, G, G, G, G,
+			/* 0x50..0x5F: P-Z [ \ ] ^ _ */
+			G, G, G, G, G, G, G, G, G, G, G, GP, GP, GP, G, GP,
+			/* 0x60..0x6F: ` a-o */
+			G, G, G, G, G, G, G, G, G, G, G, G, G, G, G, G,
+			/* 0x70..0x7E: p-z { | } ~ */
+			G, G, G, G, G, G, G, G, G, G, G, GP, G, GP, G,
+		};
+		_Static_assert(sizeof(k_ascii_props) == 95, "ASCII property table covers 0x20..0x7E");
+
+		for (int32_t i = 0; i < text_count; i++)
+			text_props[i].flags |= k_ascii_props[text[i] - 0x20u];
+
+		set_wordbreaks_utf32(text, text_count, lang, breaks);
+		for (int32_t i = 0; i < text_count; i++) {
+			if (breaks[i] == WORDBREAK_BREAK)
+				text_props[i].flags |= SKB_TEXT_PROP_WORD_BREAK;
+		}
+
+		set_linebreaks_utf32(text, text_count, lang, breaks);
+		for (int32_t i = 0; i < text_count; i++) {
+			if (breaks[i] == LINEBREAK_MUSTBREAK)
+				text_props[i].flags |= SKB_TEXT_PROP_MUST_LINE_BREAK;
+			else if (breaks[i] == LINEBREAK_ALLOWBREAK)
+				text_props[i].flags |= SKB_TEXT_PROP_ALLOW_LINE_BREAK;
+		}
+
+		SKB_TEMP_FREE(temp_alloc, breaks);
+		return;
+	}
 
 	set_graphemebreaks_utf32(text, text_count, lang, breaks);
 	for (int i = 0; i < text_count; i++) {
@@ -3739,7 +3859,7 @@ static bool skb__verify_ascii_shape(const skb_layout_t* layout)
 		for (int32_t i = expected; i < line->text_range.end; ++i) {
 			const skb_cluster_t* cluster = &layout->clusters[i];
 			const skb_glyph_t* glyph = &layout->glyphs[i];
-			if (layout->text[i] < 'a' || layout->text[i] > 'z' ||
+			if (layout->text[i] < 0x20 || layout->text[i] > 0x7e ||
 				cluster->text_offset != i || cluster->text_count != 1 ||
 				cluster->glyphs_offset != i || cluster->glyphs_count != 1 ||
 				glyph->cluster_idx != i || fabsf(glyph->offset_x - x) > 0.001f ||
@@ -3750,6 +3870,19 @@ static bool skb__verify_ascii_shape(const skb_layout_t* layout)
 		expected = line->text_range.end;
 	}
 	return expected == layout->text_count;
+}
+
+static bool skb__verify_ascii_no_line_breaks(const skb_layout_t* layout)
+{
+	for (int32_t i = 0; i < layout->text_count; ++i) {
+		const uint8_t flags = layout->text_props[i].flags;
+		if (flags & SKB_TEXT_PROP_WHITESPACE)
+			return false;
+		if (i + 1 < layout->text_count &&
+			(flags & (SKB_TEXT_PROP_ALLOW_LINE_BREAK | SKB_TEXT_PROP_MUST_LINE_BREAK)))
+			return false;
+	}
+	return true;
 }
 
 static bool skb__one_ascii_glyph_per_codepoint(const skb_layout_t* layout)
@@ -3840,14 +3973,8 @@ static bool skb__reuse_ascii_rows_with_stable_breaks(skb_layout_t* next,
 		indent.first_line_increment != 0.f ||
 		indent.level_increment != 0.f)
 		return false;
-	for (int32_t i = 0; i < old->text_count - 1; ++i)
-		if (skb__layout_text_property_at(old, i).flags &
-			(SKB_TEXT_PROP_ALLOW_LINE_BREAK | SKB_TEXT_PROP_MUST_LINE_BREAK))
-			return false;
-	for (int32_t i = 0; i < window->text_count - 1; ++i)
-		if (window->text_props[i].flags &
-			(SKB_TEXT_PROP_ALLOW_LINE_BREAK | SKB_TEXT_PROP_MUST_LINE_BREAK))
-			return false;
+	if (!old->ascii_no_line_breaks || !window->ascii_no_line_breaks)
+		return false;
 	const int32_t last_row = old->lines_count - 1;
 	const skb_layout_line_t last_value = skb_layout_get_line_at(old, last_row);
 	const skb_layout_line_t* last = &last_value;
@@ -4002,7 +4129,7 @@ skb_layout_t* skb_layout_create_ascii_edit(const skb_layout_t* layout, skb_temp_
 		layout->text_count > INT32_MAX - replacement_count)
 		return NULL;
 	for (int32_t i = 0; i < replacement_count; ++i)
-		if (replacement[i] < 'a' || replacement[i] > 'z')
+		if ((unsigned char)replacement[i] < 0x20 || (unsigned char)replacement[i] > 0x7e)
 			return NULL;
 
 	const int32_t context_start = start > 16 ? start - 16 : 0;
@@ -4031,7 +4158,8 @@ skb_layout_t* skb_layout_create_ascii_edit(const skb_layout_t* layout, skb_temp_
 	skb_free(window_text);
 	if (!window || !skb__one_ascii_glyph_per_codepoint(window) ||
 		window->shaping_runs[0].font_handle != layout->shaping_runs[0].font_handle ||
-		window->shaping_runs[0].font_size != layout->shaping_runs[0].font_size) {
+		window->shaping_runs[0].font_size != layout->shaping_runs[0].font_size ||
+		window->shaping_runs[0].script != layout->shaping_runs[0].script) {
 		skb_layout_destroy(window);
 		return NULL;
 	}
@@ -4108,7 +4236,8 @@ skb_layout_t* skb_layout_create_ascii_edit(const skb_layout_t* layout, skb_temp_
 		layout->params.layout_attributes, layout->params.attribute_collection);
 	const skb_align_t align = skb_attributes_get_horizontal_align(
 		layout->params.layout_attributes, layout->params.attribute_collection);
-	build_context.incremental_rows = indexed_reflow && layout->params.layout_width > 0.f &&
+	const bool no_line_breaks = layout->ascii_no_line_breaks && window->ascii_no_line_breaks;
+	build_context.incremental_rows = indexed_reflow && no_line_breaks && layout->params.layout_width > 0.f &&
 		skb_attributes_get_text_wrap(layout->params.layout_attributes, layout->params.attribute_collection) == SKB_WRAP_WORD_CHAR &&
 		(align == SKB_ALIGN_START || align == SKB_ALIGN_LEFT) &&
 		paragraph_padding.start == 0.f && paragraph_padding.end == 0.f &&
@@ -4152,6 +4281,7 @@ skb_layout_t* skb_layout_create_ascii_edit(const skb_layout_t* layout, skb_temp_
 		// The source and local window are checked; indexed construction preserves their invariants.
 		next->ascii_shape_valid = true;
 		next->ascii_rows_valid = true;
+		next->ascii_no_line_breaks = no_line_breaks;
 	}
 	skb__retain_flat_rows(next);
 	next->generation = layout->generation == UINT64_MAX ? 1 : layout->generation + 1;
