@@ -539,7 +539,19 @@ static int test_incremental_row_work(void)
 	}
 	skb_layout_set_utf8(original, temp, &params, "LINE1\nLINE2", -1, (skb_attribute_set_t){0});
 	ENSURE(!original->ascii_shape_valid && !original->ascii_rows_valid);
-	ENSURE(!skb_layout_create_ascii_edit(original, temp, 0, 1, "b", 1));
+	ENSURE(!skb_layout_create_ascii_edit(original, temp, 5, 6, "b", 1)); // Deleting '\n' falls back to NULL.
+	{
+		skb_layout_t* ml_edited = skb_layout_create_ascii_edit(original, temp, 0, 1, "b", 1);
+		skb_layout_t* ml_fresh = skb_layout_create_utf8(temp, &params, "bINE1\nLINE2", -1, (skb_attribute_set_t){0});
+		ENSURE(ml_edited && ml_fresh && ml_edited->lines_count == ml_fresh->lines_count);
+		for (int i = 0; i < ml_fresh->glyphs_count; ++i) {
+			const skb_glyph_t a = skb_layout_get_glyph_at(ml_edited, i), b = skb_layout_get_glyph_at(ml_fresh, i);
+			ENSURE(a.gid == b.gid && a.cluster_idx == b.cluster_idx &&
+				fabsf(a.offset_x - b.offset_x) < .001f && fabsf(a.offset_y - b.offset_y) < .001f);
+		}
+		skb_layout_destroy(ml_edited);
+		skb_layout_destroy(ml_fresh);
+	}
 	skb_layout_destroy(original); skb_layout_destroy(edited); skb_layout_destroy(fresh);
 	skb_font_collection_destroy(fonts); skb_temp_alloc_destroy(temp);
 	return 0;
@@ -621,12 +633,231 @@ static int test_empty_final_line_hit_test(void)
 	return 0;
 }
 
+static int verify_layouts_match(const skb_layout_t* a, const skb_layout_t* b)
+{
+	ENSURE(a && b);
+	ENSURE(a->text_count == b->text_count);
+	ENSURE(a->shaping_runs_count == b->shaping_runs_count);
+	ENSURE(a->clusters_count == b->clusters_count);
+	ENSURE(a->glyphs_count == b->glyphs_count);
+	ENSURE(a->layout_runs_count == b->layout_runs_count);
+	ENSURE(a->lines_count == b->lines_count);
+	ENSURE(a->decorations_count == b->decorations_count);
+	ENSURE(a->flags == b->flags);
+	ENSURE(fabsf(a->advance_y - b->advance_y) < .001f);
+	ENSURE(fabsf(a->bounds.x - b->bounds.x) < .001f && fabsf(a->bounds.y - b->bounds.y) < .001f);
+	ENSURE(fabsf(a->bounds.width - b->bounds.width) < .001f && fabsf(a->bounds.height - b->bounds.height) < .001f);
+
+	for (int32_t i = 0; i < a->text_count; ++i) {
+		ENSURE(a->text[i] == b->text[i]);
+		ENSURE(a->text_props[i].flags == b->text_props[i].flags);
+		ENSURE(a->text_props[i].script == b->text_props[i].script);
+	}
+	for (int32_t i = 0; i < a->shaping_runs_count; ++i) {
+		const skb__shaping_run_t* ra = &a->shaping_runs[i];
+		const skb__shaping_run_t* rb = &b->shaping_runs[i];
+		ENSURE(ra->text_range.start == rb->text_range.start && ra->text_range.end == rb->text_range.end);
+		ENSURE(ra->glyph_range.start == rb->glyph_range.start && ra->glyph_range.end == rb->glyph_range.end);
+		ENSURE(ra->cluster_range.start == rb->cluster_range.start && ra->cluster_range.end == rb->cluster_range.end);
+		ENSURE(ra->font_handle == rb->font_handle && ra->script == rb->script && ra->direction == rb->direction);
+	}
+	for (int32_t i = 0; i < a->clusters_count; ++i) {
+		ENSURE(a->clusters[i].text_offset == b->clusters[i].text_offset);
+		ENSURE(a->clusters[i].text_count == b->clusters[i].text_count);
+		ENSURE(a->clusters[i].glyphs_offset == b->clusters[i].glyphs_offset);
+		ENSURE(a->clusters[i].glyphs_count == b->clusters[i].glyphs_count);
+	}
+	for (int32_t i = 0; i < a->glyphs_count; ++i) {
+		const skb_glyph_t ga = skb_layout_get_glyph_at(a, i);
+		const skb_glyph_t gb = skb_layout_get_glyph_at(b, i);
+		ENSURE(ga.gid == gb.gid && ga.cluster_idx == gb.cluster_idx);
+		ENSURE(fabsf(ga.advance_x - gb.advance_x) < .001f);
+		ENSURE(fabsf(ga.offset_x - gb.offset_x) < .001f && fabsf(ga.offset_y - gb.offset_y) < .001f);
+	}
+	if (a->params.flags & SKB_LAYOUT_PARAMS_KEEP_SHAPE) {
+		ENSURE(a->shaped_glyphs_count == b->shaped_glyphs_count && a->shaped_clusters_count == b->shaped_clusters_count);
+		for (int32_t i = 0; i < a->shaped_glyphs_count; ++i) {
+			ENSURE(a->shaped_glyphs[i].gid == b->shaped_glyphs[i].gid);
+			ENSURE(a->shaped_glyphs[i].cluster_idx == b->shaped_glyphs[i].cluster_idx);
+			ENSURE(fabsf(a->shaped_glyphs[i].advance_x - b->shaped_glyphs[i].advance_x) < .001f);
+			ENSURE(fabsf(a->shaped_glyphs[i].offset_x - b->shaped_glyphs[i].offset_x) < .001f);
+			ENSURE(fabsf(a->shaped_glyphs[i].offset_y - b->shaped_glyphs[i].offset_y) < .001f);
+		}
+	}
+	for (int32_t i = 0; i < a->layout_runs_count; ++i) {
+		const skb_layout_run_t ra = skb_layout_get_layout_run_at(a, i);
+		const skb_layout_run_t rb = skb_layout_get_layout_run_at(b, i);
+		ENSURE(ra.glyph_range.start == rb.glyph_range.start && ra.glyph_range.end == rb.glyph_range.end);
+		ENSURE(ra.cluster_range.start == rb.cluster_range.start && ra.cluster_range.end == rb.cluster_range.end);
+		ENSURE(ra.flags == rb.flags && ra.font_handle == rb.font_handle);
+		ENSURE(fabsf(ra.ref_baseline - rb.ref_baseline) < .001f);
+		ENSURE(fabsf(ra.bounds.x - rb.bounds.x) < .001f && fabsf(ra.bounds.y - rb.bounds.y) < .001f);
+		ENSURE(fabsf(ra.bounds.width - rb.bounds.width) < .001f && fabsf(ra.bounds.height - rb.bounds.height) < .001f);
+	}
+	for (int32_t i = 0; i < a->lines_count; ++i) {
+		const skb_layout_line_t la = skb_layout_get_line_at(a, i);
+		const skb_layout_line_t lb = skb_layout_get_line_at(b, i);
+		ENSURE(la.text_range.start == lb.text_range.start && la.text_range.end == lb.text_range.end);
+		ENSURE(la.layout_run_range.start == lb.layout_run_range.start && la.layout_run_range.end == lb.layout_run_range.end);
+		ENSURE(la.last_grapheme_offset == lb.last_grapheme_offset && la.flags == lb.flags);
+		ENSURE(fabsf(la.ascender - lb.ascender) < .001f && fabsf(la.descender - lb.descender) < .001f);
+		ENSURE(fabsf(la.baseline - lb.baseline) < .001f);
+		ENSURE(fabsf(la.bounds.x - lb.bounds.x) < .001f && fabsf(la.bounds.y - lb.bounds.y) < .001f);
+		ENSURE(fabsf(la.bounds.width - lb.bounds.width) < .001f && fabsf(la.bounds.height - lb.bounds.height) < .001f);
+		ENSURE(fabsf(la.culling_bounds.x - lb.culling_bounds.x) < .001f && fabsf(la.culling_bounds.y - lb.culling_bounds.y) < .001f);
+		ENSURE(fabsf(la.culling_bounds.width - lb.culling_bounds.width) < .001f && fabsf(la.culling_bounds.height - lb.culling_bounds.height) < .001f);
+		ENSURE(fabsf(la.common_glyph_bounds.x - lb.common_glyph_bounds.x) < .001f && fabsf(la.common_glyph_bounds.y - lb.common_glyph_bounds.y) < .001f);
+		ENSURE(fabsf(la.common_glyph_bounds.width - lb.common_glyph_bounds.width) < .001f && fabsf(la.common_glyph_bounds.height - lb.common_glyph_bounds.height) < .001f);
+	}
+	return 0;
+}
+
+static int test_multiline_ascii_edit(void)
+{
+	skb_temp_alloc_t* temp = skb_temp_alloc_create(4096);
+	skb_font_collection_t* fonts = skb_font_collection_create();
+	ENSURE(temp && fonts);
+	ENSURE(skb_font_collection_add_font(fonts, "data/IBMPlexSans-Regular.ttf", SKB_FONT_FAMILY_DEFAULT, NULL));
+
+	// Build a 64-line document with an empty line in the middle.
+	char doc[4096];
+	int32_t doc_len = 0;
+	int32_t para_offsets[64];
+	for (int32_t p = 0; p < 64; ++p) {
+		para_offsets[p] = doc_len;
+		if (p == 10) {
+			doc[doc_len++] = '\n'; // Empty paragraph
+		} else {
+			int n = snprintf(doc + doc_len, sizeof(doc) - (size_t)doc_len,
+				"line %02d: the quick brown fox jumps over the lazy dog%s", p, p < 63 ? "\n" : "");
+			ENSURE(n > 0);
+			doc_len += n;
+		}
+	}
+	doc[doc_len] = '\0';
+
+	// 1) Bounded width + SKB_WRAP_WORD_CHAR + SKB_LAYOUT_PARAMS_KEEP_SHAPE
+	{
+		const skb_attribute_t attrs[] = {
+			skb_attribute_make_font_size(15.f),
+			skb_attribute_make_text_wrap(SKB_WRAP_WORD_CHAR),
+		};
+		skb_layout_params_t params = {
+			.font_collection = fonts,
+			.layout_width = 240.f,
+			.flags = SKB_LAYOUT_PARAMS_KEEP_SHAPE,
+			.layout_attributes = SKB_ATTRIBUTE_SET_FROM_STATIC_ARRAY(attrs),
+		};
+
+		skb_layout_t* layout = skb_layout_create_utf8(temp, &params, doc, doc_len, (skb_attribute_set_t){0});
+		ENSURE(layout);
+
+		// Rejections: deleting '\n', inserting '\n', non-ASCII replacement.
+		const int32_t first_lf = para_offsets[1] - 1;
+		ENSURE(doc[first_lf] == '\n');
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, first_lf, first_lf + 1, "x", 1));
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, first_lf - 1, first_lf + 2, "x", 1));
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 5, 5, "\n", 1));
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 5, 5, "\xc3\xa9", 2));
+
+		// Test edits across first paragraph, empty paragraph, middle paragraph (wrap change!), and last paragraph.
+		struct { int32_t start, end; const char* rep; } cases[] = {
+			{ 0, 0, "PREFIX " },                                      // insert at start of para 0
+			{ para_offsets[10], para_offsets[10], "filled" },         // insert into empty para 10
+			{ para_offsets[32] + 9, para_offsets[32] + 9, "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" }, // add wrapped line (shifts suffix Y!)
+			{ para_offsets[32] + 9, para_offsets[32] + 40, "" },      // delete inside middle para (removes wrapped line!)
+			{ doc_len, doc_len, "!" },                                // append to last para (no trailing '\n')
+		};
+
+		for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+			const int32_t rep_len = (int32_t)strlen(cases[c].rep);
+			skb_layout_t* edited = skb_layout_create_ascii_edit(layout, temp, cases[c].start, cases[c].end, cases[c].rep, rep_len);
+			ENSURE(edited);
+
+			char expected[4300];
+			const int32_t tail_len = doc_len - cases[c].end;
+			memcpy(expected, doc, (size_t)cases[c].start);
+			memcpy(expected + cases[c].start, cases[c].rep, (size_t)rep_len);
+			memcpy(expected + cases[c].start + rep_len, doc + cases[c].end, (size_t)tail_len);
+			const int32_t expected_len = cases[c].start + rep_len + tail_len;
+			expected[expected_len] = '\0';
+
+			skb_layout_t* fresh = skb_layout_create_utf8(temp, &params, expected, expected_len, (skb_attribute_set_t){0});
+			ENSURE(verify_layouts_match(edited, fresh) == 0);
+			skb_layout_destroy(edited);
+			skb_layout_destroy(fresh);
+		}
+		skb_layout_destroy(layout);
+	}
+
+	// 2) Trailing '\n' document + unbounded width (SKB_SIZE_AUTO) + chained edits
+	{
+		const skb_attribute_t attrs[] = {
+			skb_attribute_make_font_size(14.f),
+		};
+		skb_layout_params_t params = {
+			.font_collection = fonts,
+			.layout_width = SKB_SIZE_AUTO,
+			.layout_attributes = SKB_ATTRIBUTE_SET_FROM_STATIC_ARRAY(attrs),
+		};
+		const char* init = "alpha\nbeta\ngamma\n";
+		skb_layout_t* l0 = skb_layout_create_utf8(temp, &params, init, -1, (skb_attribute_set_t){0});
+		ENSURE(l0);
+		// Appending after trailing '\n' creates a new paragraph -> must fall back to NULL.
+		ENSURE(!skb_layout_create_ascii_edit(l0, temp, (int32_t)strlen(init), (int32_t)strlen(init), "x", 1));
+		// Edit last paragraph ("gamma\n" -> "gamma_long\n"), preserving empty final line.
+		skb_layout_t* l1 = skb_layout_create_ascii_edit(l0, temp, 16, 16, "_long", 5);
+		skb_layout_t* f1 = skb_layout_create_utf8(temp, &params, "alpha\nbeta\ngamma_long\n", -1, (skb_attribute_set_t){0});
+		ENSURE(verify_layouts_match(l1, f1) == 0);
+		// Chain a second edit on middle paragraph ("beta\n" -> "\n").
+		skb_layout_t* l2 = skb_layout_create_ascii_edit(l1, temp, 6, 10, "", 0);
+		skb_layout_t* f2 = skb_layout_create_utf8(temp, &params, "alpha\n\ngamma_long\n", -1, (skb_attribute_set_t){0});
+		ENSURE(verify_layouts_match(l2, f2) == 0);
+		skb_layout_destroy(l0);
+		skb_layout_destroy(l1);
+		skb_layout_destroy(f1);
+		skb_layout_destroy(l2);
+		skb_layout_destroy(f2);
+	}
+
+	// 3) Center alignment: unbounded must fall back to NULL, bounded must match fresh exactly.
+	{
+		const skb_attribute_t attrs[] = {
+			skb_attribute_make_font_size(14.f),
+			skb_attribute_make_horizontal_align(SKB_ALIGN_CENTER),
+		};
+		skb_layout_params_t unbounded = {
+			.font_collection = fonts,
+			.layout_width = SKB_SIZE_AUTO,
+			.layout_attributes = SKB_ATTRIBUTE_SET_FROM_STATIC_ARRAY(attrs),
+		};
+		skb_layout_t* u = skb_layout_create_utf8(temp, &unbounded, "short\nlonger line", -1, (skb_attribute_set_t){0});
+		ENSURE(u && !skb_layout_create_ascii_edit(u, temp, 0, 0, "very very ", 10));
+		skb_layout_destroy(u);
+
+		skb_layout_params_t bounded = unbounded;
+		bounded.layout_width = 300.f;
+		skb_layout_t* b0 = skb_layout_create_utf8(temp, &bounded, "short\nlonger line", -1, (skb_attribute_set_t){0});
+		skb_layout_t* b1 = skb_layout_create_ascii_edit(b0, temp, 0, 0, "very ", 5);
+		skb_layout_t* bf = skb_layout_create_utf8(temp, &bounded, "very short\nlonger line", -1, (skb_attribute_set_t){0});
+		ENSURE(verify_layouts_match(b1, bf) == 0);
+		skb_layout_destroy(b0);
+		skb_layout_destroy(b1);
+		skb_layout_destroy(bf);
+	}
+
+	skb_font_collection_destroy(fonts);
+	skb_temp_alloc_destroy(temp);
+	return 0;
+}
+
 int layout_tests(void)
 {
 	RUN_SUBTEST(test_init);
 	RUN_SUBTEST(test_empty_final_line_hit_test);
 	RUN_SUBTEST(test_indexed_changed_wrap);
 	RUN_SUBTEST(test_incremental_row_work);
+	RUN_SUBTEST(test_multiline_ascii_edit);
 	RUN_SUBTEST(test_shared_rows);
 	RUN_SUBTEST(test_long_wrapped_word);
 	RUN_SUBTEST(test_missing_script);
