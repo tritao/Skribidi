@@ -539,7 +539,7 @@ static int test_incremental_row_work(void)
 	}
 	skb_layout_set_utf8(original, temp, &params, "LINE1\nLINE2", -1, (skb_attribute_set_t){0});
 	ENSURE(!original->ascii_shape_valid && !original->ascii_rows_valid);
-	ENSURE(!skb_layout_create_ascii_edit(original, temp, 5, 6, "b", 1)); // Deleting '\n' falls back to NULL.
+	ENSURE(!skb_layout_create_ascii_edit(original, temp, 5, 6, "b", 1)); // Merging all paragraphs spans full layout -> falls back to NULL.
 	{
 		skb_layout_t* ml_edited = skb_layout_create_ascii_edit(original, temp, 0, 1, "b", 1);
 		skb_layout_t* ml_fresh = skb_layout_create_utf8(temp, &params, "bINE1\nLINE2", -1, (skb_attribute_set_t){0});
@@ -644,6 +644,7 @@ static int verify_layouts_match(const skb_layout_t* a, const skb_layout_t* b)
 	ENSURE(a->lines_count == b->lines_count);
 	ENSURE(a->decorations_count == b->decorations_count);
 	ENSURE(a->flags == b->flags);
+	ENSURE(a->resolved_direction == b->resolved_direction);
 	ENSURE(fabsf(a->advance_y - b->advance_y) < .001f);
 	ENSURE(fabsf(a->bounds.x - b->bounds.x) < .001f && fabsf(a->bounds.y - b->bounds.y) < .001f);
 	ENSURE(fabsf(a->bounds.width - b->bounds.width) < .001f && fabsf(a->bounds.height - b->bounds.height) < .001f);
@@ -689,6 +690,7 @@ static int verify_layouts_match(const skb_layout_t* a, const skb_layout_t* b)
 		const skb_layout_run_t rb = skb_layout_get_layout_run_at(b, i);
 		ENSURE(ra.glyph_range.start == rb.glyph_range.start && ra.glyph_range.end == rb.glyph_range.end);
 		ENSURE(ra.cluster_range.start == rb.cluster_range.start && ra.cluster_range.end == rb.cluster_range.end);
+		ENSURE(ra.type == rb.type && ra.direction == rb.direction && ra.script == rb.script && ra.bidi_level == rb.bidi_level);
 		ENSURE(ra.flags == rb.flags && ra.font_handle == rb.font_handle);
 		ENSURE(fabsf(ra.ref_baseline - rb.ref_baseline) < .001f);
 		ENSURE(fabsf(ra.bounds.x - rb.bounds.x) < .001f && fabsf(ra.bounds.y - rb.bounds.y) < .001f);
@@ -752,21 +754,34 @@ static int test_multiline_ascii_edit(void)
 		skb_layout_t* layout = skb_layout_create_utf8(temp, &params, doc, doc_len, (skb_attribute_set_t){0});
 		ENSURE(layout);
 
-		// Rejections: deleting '\n', inserting '\n', non-ASCII replacement.
+		// Rejections: unsupported paragraph breaks (\r, U+0085, U+2028, U+2029) and edits spanning 3+ paragraphs.
 		const int32_t first_lf = para_offsets[1] - 1;
-		ENSURE(doc[first_lf] == '\n');
-		ENSURE(!skb_layout_create_ascii_edit(layout, temp, first_lf, first_lf + 1, "x", 1));
-		ENSURE(!skb_layout_create_ascii_edit(layout, temp, first_lf - 1, first_lf + 2, "x", 1));
-		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 5, 5, "\n", 1));
-		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 5, 5, "\xc3\xa9", 2));
+		const int32_t second_lf = para_offsets[2] - 1;
+		ENSURE(doc[first_lf] == '\n' && doc[second_lf] == '\n');
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 5, 5, "\r", 1));
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 5, 5, "\xc2\x85", 2));
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 5, 5, "\xe2\x80\xa8", 3));
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 5, 5, "\xe2\x80\xa9", 3));
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, first_lf, second_lf + 1, "x", 1));
 
-		// Test edits across first paragraph, empty paragraph, middle paragraph (wrap change!), and last paragraph.
+		// Test edits across first paragraph, empty paragraph, middle paragraph (wrap change!), last paragraph,
+		// Enter / newline insertion (splitting 1 para into 2+), and Backspace / newline deletion (merging 2 paras).
 		struct { int32_t start, end; const char* rep; } cases[] = {
 			{ 0, 0, "PREFIX " },                                      // insert at start of para 0
 			{ para_offsets[10], para_offsets[10], "filled" },         // insert into empty para 10
 			{ para_offsets[32] + 9, para_offsets[32] + 9, "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" }, // add wrapped line (shifts suffix Y!)
 			{ para_offsets[32] + 9, para_offsets[32] + 40, "" },      // delete inside middle para (removes wrapped line!)
 			{ doc_len, doc_len, "!" },                                // append to last para (no trailing '\n')
+			{ 0, 0, "\n" },                                           // Enter at start of para 0
+			{ 5, 5, "\n" },                                           // Enter in middle of para 0
+			{ first_lf, first_lf, "\n" },                             // Enter at end of para 0 (before '\n')
+			{ para_offsets[10], para_offsets[10], "\n" },             // Enter inside empty para 10
+			{ para_offsets[32] + 5, para_offsets[32] + 8, "A\nB\nC" }, // multi-newline replacement in middle para
+			{ doc_len, doc_len, "\n" },                               // Enter at end of last para (adds empty trailing line)
+			{ first_lf, first_lf + 1, "" },                           // Backspace merging para 0 and para 1
+			{ first_lf - 1, first_lf + 2, "x" },                      // replace across '\n' merging para 0 and para 1
+			{ para_offsets[10], para_offsets[10] + 1, "" },           // delete empty para 10
+			{ para_offsets[63] - 1, para_offsets[63], "" },           // Backspace merging last two paras
 		};
 
 		for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
@@ -801,10 +816,44 @@ static int test_multiline_ascii_edit(void)
 			.layout_attributes = SKB_ATTRIBUTE_SET_FROM_STATIC_ARRAY(attrs),
 		};
 		const char* init = "alpha\nbeta\ngamma\n";
+		const int32_t init_len = (int32_t)strlen(init);
 		skb_layout_t* l0 = skb_layout_create_utf8(temp, &params, init, -1, (skb_attribute_set_t){0});
 		ENSURE(l0);
-		// Appending after trailing '\n' creates a new paragraph -> must fall back to NULL.
-		ENSURE(!skb_layout_create_ascii_edit(l0, temp, (int32_t)strlen(init), (int32_t)strlen(init), "x", 1));
+		// Appending text after trailing '\n' creates a new paragraph on the empty final line.
+		{
+			skb_layout_t* la = skb_layout_create_ascii_edit(l0, temp, init_len, init_len, "x", 1);
+			skb_layout_t* fa = skb_layout_create_utf8(temp, &params, "alpha\nbeta\ngamma\nx", -1, (skb_attribute_set_t){0});
+			ENSURE(verify_layouts_match(la, fa) == 0);
+			skb_layout_destroy(la);
+			skb_layout_destroy(fa);
+		}
+		// Enter at end of trailing-'\n' document, then Backspace to delete the empty final paragraph.
+		{
+			skb_layout_t* le = skb_layout_create_ascii_edit(l0, temp, init_len, init_len, "\n", 1);
+			skb_layout_t* fe = skb_layout_create_utf8(temp, &params, "alpha\nbeta\ngamma\n\n", -1, (skb_attribute_set_t){0});
+			ENSURE(verify_layouts_match(le, fe) == 0);
+			skb_layout_t* lb = skb_layout_create_ascii_edit(le, temp, init_len, init_len + 1, "", 0);
+			ENSURE(verify_layouts_match(lb, l0) == 0);
+			skb_layout_destroy(le);
+			skb_layout_destroy(fe);
+			skb_layout_destroy(lb);
+		}
+		// Delete the trailing '\n' of the document ("gamma\n" -> "gamma").
+		{
+			skb_layout_t* ld = skb_layout_create_ascii_edit(l0, temp, init_len - 1, init_len, "", 0);
+			skb_layout_t* fd = skb_layout_create_utf8(temp, &params, "alpha\nbeta\ngamma", -1, (skb_attribute_set_t){0});
+			ENSURE(verify_layouts_match(ld, fd) == 0);
+			skb_layout_destroy(ld);
+			skb_layout_destroy(fd);
+		}
+		// Merge first two paragraphs ("alpha\nbeta\ngamma\n" -> "alphabeta\ngamma\n").
+		{
+			skb_layout_t* lm = skb_layout_create_ascii_edit(l0, temp, 5, 6, "", 0);
+			skb_layout_t* fm = skb_layout_create_utf8(temp, &params, "alphabeta\ngamma\n", -1, (skb_attribute_set_t){0});
+			ENSURE(verify_layouts_match(lm, fm) == 0);
+			skb_layout_destroy(lm);
+			skb_layout_destroy(fm);
+		}
 		// Edit last paragraph ("gamma\n" -> "gamma_long\n"), preserving empty final line.
 		skb_layout_t* l1 = skb_layout_create_ascii_edit(l0, temp, 16, 16, "_long", 5);
 		skb_layout_t* f1 = skb_layout_create_utf8(temp, &params, "alpha\nbeta\ngamma_long\n", -1, (skb_attribute_set_t){0});
@@ -851,6 +900,181 @@ static int test_multiline_ascii_edit(void)
 	return 0;
 }
 
+static int32_t utf8_byte_offset_for_cp(const char* utf8, int32_t cp_index)
+{
+	int32_t byte_off = 0;
+	int32_t cp = 0;
+	while (utf8[byte_off] != '\0' && cp < cp_index) {
+		const unsigned char c = (unsigned char)utf8[byte_off];
+		if ((c & 0x80u) == 0)
+			byte_off += 1;
+		else if ((c & 0xE0u) == 0xC0u)
+			byte_off += 2;
+		else if ((c & 0xF0u) == 0xE0u)
+			byte_off += 3;
+		else
+			byte_off += 4;
+		++cp;
+	}
+	return byte_off;
+}
+
+static int verify_unicode_edit(const skb_layout_t* layout, skb_temp_alloc_t* temp,
+	const skb_layout_params_t* params, const char* doc_utf8,
+	int32_t cp_start, int32_t cp_end, const char* rep_utf8)
+{
+	const int32_t rep_bytes = (int32_t)strlen(rep_utf8);
+	skb_layout_t* edited = skb_layout_create_ascii_edit(layout, temp, cp_start, cp_end, rep_utf8, rep_bytes);
+	ENSURE(edited != NULL);
+
+	const int32_t doc_bytes = (int32_t)strlen(doc_utf8);
+	const int32_t start_byte = utf8_byte_offset_for_cp(doc_utf8, cp_start);
+	const int32_t end_byte = utf8_byte_offset_for_cp(doc_utf8, cp_end);
+	const int32_t tail_bytes = doc_bytes - end_byte;
+	char expected[2048];
+	ENSURE(start_byte + rep_bytes + tail_bytes < (int32_t)sizeof(expected));
+	memcpy(expected, doc_utf8, (size_t)start_byte);
+	memcpy(expected + start_byte, rep_utf8, (size_t)rep_bytes);
+	memcpy(expected + start_byte + rep_bytes, doc_utf8 + end_byte, (size_t)tail_bytes);
+	const int32_t expected_bytes = start_byte + rep_bytes + tail_bytes;
+	expected[expected_bytes] = '\0';
+
+	skb_layout_t* fresh = skb_layout_create_utf8(temp, params, expected, expected_bytes, (skb_attribute_set_t){0});
+	ENSURE(verify_layouts_match(edited, fresh) == 0);
+	skb_layout_destroy(edited);
+	skb_layout_destroy(fresh);
+	return 0;
+}
+
+static int test_multiline_unicode_edit(void)
+{
+	skb_temp_alloc_t* temp = skb_temp_alloc_create(8192);
+	skb_font_collection_t* fonts = skb_font_collection_create();
+	ENSURE(temp && fonts);
+	ENSURE(skb_font_collection_add_font(fonts, "data/IBMPlexSans-Regular.ttf", SKB_FONT_FAMILY_DEFAULT, NULL));
+	ENSURE(skb_font_collection_add_font(fonts, "data/IBMPlexSansJP-Regular.ttf", SKB_FONT_FAMILY_DEFAULT, NULL));
+	ENSURE(skb_font_collection_add_font(fonts, "data/IBMPlexSansHebrew-Regular.ttf", SKB_FONT_FAMILY_DEFAULT, NULL));
+	ENSURE(skb_font_collection_add_font(fonts, "data/IBMPlexSansArabic-Regular.ttf", SKB_FONT_FAMILY_DEFAULT, NULL));
+	ENSURE(skb_font_collection_add_font(fonts, "data/NotoColorEmoji-Regular.ttf", SKB_FONT_FAMILY_EMOJI, NULL));
+
+	// 1) Multi-script LTR document: accented Latin, CJK, mixed Latin+Hebrew+Emoji, Arabic+Emoji, trailing Emoji
+	{
+		const skb_attribute_t attrs[] = {
+			skb_attribute_make_font_size(15.f),
+			skb_attribute_make_text_wrap(SKB_WRAP_WORD_CHAR),
+		};
+		skb_layout_params_t params = {
+			.font_collection = fonts,
+			.layout_width = 220.f,
+			.flags = SKB_LAYOUT_PARAMS_KEEP_SHAPE,
+			.layout_attributes = SKB_ATTRIBUTE_SET_FROM_STATIC_ARRAY(attrs),
+		};
+
+		const char* p0 = "0 Latin caf\xc3\xa9 r\xc3\xa9sum\xc3\xa9 na\xc3\xafve\n";
+		const char* p1 = "1 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88 \xe6\xbc\xa2\xe5\xad\x97\xe3\x81\xa8\xe3\x81\xb2\xe3\x82\x89\xe3\x81\x8c\xe3\x81\xaa\n";
+		const char* p2 = "2 Latin caf\xc3\xa9 \xd7\x90\xd7\x91\xd7\x92 \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d \xf0\x9f\x9a\x80\xe2\x9c\xa8 mixed long line for wrapping\n";
+		const char* p3 = "3 \xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 hello \xf0\x9f\x8c\x8d\xf0\x9f\x94\xa5\n";
+		const char* p4 = "4 \xf0\x9f\x9a\x80\xe2\x9c\xa8 caf\xc3\xa9 r\xc3\xa9sum\xc3\xa9 tail";
+
+		char doc[1024];
+		snprintf(doc, sizeof(doc), "%s%s%s%s%s", p0, p1, p2, p3, p4);
+		const int32_t cp_p0 = 0;
+		const int32_t cp_p1 = cp_p0 + skb_utf8_to_utf32_count(p0, -1);
+		const int32_t cp_p2 = cp_p1 + skb_utf8_to_utf32_count(p1, -1);
+		const int32_t cp_p3 = cp_p2 + skb_utf8_to_utf32_count(p2, -1);
+		const int32_t cp_p4 = cp_p3 + skb_utf8_to_utf32_count(p3, -1);
+		const int32_t cp_end = cp_p4 + skb_utf8_to_utf32_count(p4, -1);
+
+		skb_layout_t* layout = skb_layout_create_utf8(temp, &params, doc, -1, (skb_attribute_set_t){0});
+		ENSURE(layout && layout->text_count == cp_end);
+		// Verify multi-shaping-run paragraphs actually exist in this layout.
+		ENSURE(layout->shaping_runs_count > 8);
+
+		// Rejections: unsupported paragraph breaks and 3+ paragraph span.
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, cp_p2 + 2, cp_p2 + 2, "\r", 1));
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, cp_p2 + 2, cp_p2 + 2, "\xe2\x80\xa8", 3));
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, cp_p1 - 1, cp_p2, "x", 1));
+
+		// Accented Latin edits (ASCII + UTF-8)
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p0 + 2, cp_p0 + 2, "ASCII ") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p0 + 12, cp_p0 + 12, "\xc3\xa9\xc3\xa0\xc3\xbc") == 0);
+		// CJK edits (insert & delete multi-byte chars, wrap change)
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p1 + 5, cp_p1 + 5, "\xe6\x9d\xb1\xe4\xba\xac\xe3\x82\xbf\xe3\x83\xaf\xe3\x83\xbc") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p1 + 2, cp_p1 + 5, "") == 0);
+		// Mixed-script paragraph (Latin + Hebrew RTL + Emoji): insert Hebrew, Emoji, Enter, Backspace
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p2 + 13, cp_p2 + 13, "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d ") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p2 + 22, cp_p2 + 22, "\xf0\x9f\x94\xa5\xf0\x9f\x8e\x89") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p2 + 21, cp_p2 + 21, "\n") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p2 + 22, cp_p2 + 23, "") == 0); // delete 🚀
+		// Merge para 1 (CJK) and para 2 (mixed Latin+Hebrew+Emoji) across '\n'
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p2 - 1, cp_p2, "") == 0);
+		// Arabic + Emoji para 3
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p3 + 4, cp_p3 + 4, " \xd8\xb9\xd8\xa7\xd9\x84\xd9\x85") == 0);
+		// Append UTF-8 & Enter to final para 4
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_end, cp_end, " caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xf0\x9f\x9a\x80") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_end, cp_end, "\n") == 0);
+
+		skb_layout_destroy(layout);
+	}
+
+	// 2) Pure RTL Hebrew/Arabic multi-paragraph document (resolved_direction == SKB_DIRECTION_RTL)
+	{
+		const skb_attribute_t attrs[] = {
+			skb_attribute_make_font_size(15.f),
+			skb_attribute_make_text_wrap(SKB_WRAP_WORD_CHAR),
+		};
+		skb_layout_params_t params = {
+			.font_collection = fonts,
+			.layout_width = 220.f,
+			.flags = SKB_LAYOUT_PARAMS_KEEP_SHAPE,
+			.layout_attributes = SKB_ATTRIBUTE_SET_FROM_STATIC_ARRAY(attrs),
+		};
+
+		const char* p0 = "\xd7\x90\xd7\x91\xd7\x92 \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d \xd7\xa2\xd7\x95\xd7\x9c\xd7\x9d\n";
+		const char* p1 = "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 \xd8\xa8\xd8\xa7\xd9\x84\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85\n";
+		const char* p2 = "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d \xd7\x9b\xd7\x99\xd7\xaa\xd7\x94 \xd7\x90\n";
+		char doc[512];
+		snprintf(doc, sizeof(doc), "%s%s%s", p0, p1, p2);
+		const int32_t cp_p1 = skb_utf8_to_utf32_count(p0, -1);
+		const int32_t cp_p2 = cp_p1 + skb_utf8_to_utf32_count(p1, -1);
+
+		skb_layout_t* layout = skb_layout_create_utf8(temp, &params, doc, -1, (skb_attribute_set_t){0});
+		ENSURE(layout && layout->resolved_direction == SKB_DIRECTION_RTL);
+
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, 3, 3, " \xd7\x97\xd7\x93\xd7\xa9") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p1 + 5, cp_p1 + 5, " \xd8\xac\xd9\x85\xd9\x8a\xd9\x84") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p1 + 3, cp_p1 + 3, "\n") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p1 - 1, cp_p1, "") == 0);
+		ENSURE(verify_unicode_edit(layout, temp, &params, doc, cp_p2 + 2, cp_p2 + 4, "") == 0);
+		// Flipping para 0 resolved_direction from RTL to LTR under SKB_DIRECTION_AUTO must fall back to NULL.
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 0, 0, "Hello ", 6));
+
+		skb_layout_destroy(layout);
+	}
+
+	// 3) Cross-paragraph script inheritance guard: COMMON leading digits after CJK must fall back to NULL
+	{
+		const skb_attribute_t attrs[] = {
+			skb_attribute_make_font_size(15.f),
+		};
+		skb_layout_params_t params = {
+			.font_collection = fonts,
+			.layout_width = 220.f,
+			.layout_attributes = SKB_ATTRIBUTE_SET_FROM_STATIC_ARRAY(attrs),
+		};
+		const char* doc = "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n123 abc\n\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88";
+		skb_layout_t* layout = skb_layout_create_utf8(temp, &params, doc, -1, (skb_attribute_set_t){0});
+		ENSURE(layout);
+		// Offset 4 is '1' (COMMON), which inherited HANI from para 0, whereas isolated "123 abc\n" resolves to LATN.
+		ENSURE(!skb_layout_create_ascii_edit(layout, temp, 8, 8, "x", 1));
+		skb_layout_destroy(layout);
+	}
+
+	skb_font_collection_destroy(fonts);
+	skb_temp_alloc_destroy(temp);
+	return 0;
+}
+
 int layout_tests(void)
 {
 	RUN_SUBTEST(test_init);
@@ -858,6 +1082,7 @@ int layout_tests(void)
 	RUN_SUBTEST(test_indexed_changed_wrap);
 	RUN_SUBTEST(test_incremental_row_work);
 	RUN_SUBTEST(test_multiline_ascii_edit);
+	RUN_SUBTEST(test_multiline_unicode_edit);
 	RUN_SUBTEST(test_shared_rows);
 	RUN_SUBTEST(test_long_wrapped_word);
 	RUN_SUBTEST(test_missing_script);

@@ -4169,14 +4169,26 @@ static void skb__materialize_shape_for_reflow(skb_layout_t* layout, bool positio
 	skb__release_shape_pieces(layout);
 }
 
-static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, skb_temp_alloc_t* temp_alloc,
+static inline bool skb__is_unsupported_para_break(uint32_t cp)
+{
+	return cp == '\r' || cp == 0x000Bu || cp == 0x000Cu ||
+		(cp >= 0x001Cu && cp <= 0x001Eu) ||
+		cp == 0x0085u || cp == 0x2028u || cp == 0x2029u;
+}
+
+static inline bool skb__is_implicit_script(uint32_t cp)
+{
+	const SBScript s = SBCodepointGetScript(cp);
+	return s == SB_SCRIPT_COMMON || s == SB_SCRIPT_INHERITED;
+}
+
+static skb_layout_t* skb__try_multiline_paragraph_edit(const skb_layout_t* layout, skb_temp_alloc_t* temp_alloc,
 	int32_t start, int32_t end, const char* replacement, int32_t replacement_count)
 {
 	if (layout->shape_pieces_count != 0 || layout->row_pieces_count != 0 ||
 		layout->text_count <= 0 || layout->lines_count <= 0 ||
 		layout->decorations_count != 0 || layout->flags != 0 ||
-		layout->content_runs_count != 1 || layout->shaping_runs_count <= 1 ||
-		layout->resolved_direction != SKB_DIRECTION_LTR)
+		layout->content_runs_count != 1 || layout->shaping_runs_count <= 1)
 		return NULL;
 
 	const skb__content_run_t* content = &layout->content_runs[0];
@@ -4196,9 +4208,6 @@ static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, s
 	const skb_attribute_set_t layout_attrs = layout->params.layout_attributes;
 	const skb_attribute_collection_t* attr_collection = layout->params.attribute_collection;
 
-	if (skb_attributes_get_text_base_direction(layout_attrs, attr_collection) == SKB_DIRECTION_RTL)
-		return NULL;
-
 	if ((layout->params.flags & SKB_LAYOUT_PARAMS_IGNORE_OVERFLOW) == 0) {
 		const skb_text_overflow_t overflow = skb_attributes_get_text_overflow(layout_attrs, attr_collection);
 		if (overflow != SKB_OVERFLOW_NONE && overflow != SKB_OVERFLOW_SCROLL)
@@ -4211,8 +4220,10 @@ static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, s
 	const bool has_width_constraint = layout->params.layout_width >= 0.f;
 	const bool has_height_constraint = layout->params.layout_height >= 0.f;
 
+	const bool layout_is_rtl = skb_is_rtl(layout->resolved_direction);
 	const skb_align_t horizontal_align = skb_attributes_get_horizontal_align(layout_attrs, attr_collection);
-	if (!has_width_constraint && horizontal_align != SKB_ALIGN_START && horizontal_align != SKB_ALIGN_LEFT)
+	const skb_align_t resolved_h_align = skb_get_directional_align(layout_is_rtl, horizontal_align);
+	if (!has_width_constraint && resolved_h_align != SKB_ALIGN_LEFT)
 		return NULL;
 
 	if (has_height_constraint && (layout->params.flags & SKB_LAYOUT_PARAMS_IGNORE_VERTICAL_ALIGN) == 0) {
@@ -4240,56 +4251,90 @@ static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, s
 		inline_padding.top != 0.f || inline_padding.bottom != 0.f)
 		return NULL;
 
-	if (!skb__is_pure_ascii_with_lf(layout->text, layout->text_count))
+	const int32_t rep_cp_count = replacement_count > 0
+		? skb_utf8_to_utf32(replacement, replacement_count, NULL, 0)
+		: 0;
+	if (rep_cp_count < 0 || layout->text_count > INT32_MAX - rep_cp_count)
 		return NULL;
 
-	for (int32_t i = 0; i < layout->shaping_runs_count; ++i) {
-		const skb__shaping_run_t* sr = &layout->shaping_runs[i];
-		if (sr->direction != SKB_DIRECTION_LTR || sr->is_emoji || sr->content_run_idx != 0)
-			return NULL;
+	// Locate the '\n'-terminated paragraph span [para_start, para_end) covering [start, end).
+	const int32_t start_probe = (start < layout->text_count) ? start : (layout->text_count - 1);
+	int32_t para_start = start_probe;
+	while (para_start > 0 && layout->text[para_start - 1] != '\n')
+		--para_start;
+
+	const int32_t end_probe = (end > start) ? (end - 1) : start_probe;
+	int32_t para_end = end_probe + 1;
+	while (para_end < layout->text_count && layout->text[para_end - 1] != '\n')
+		++para_end;
+
+	// If the edit deletes the trailing '\n' of a non-final paragraph, it merges with the next paragraph.
+	if (end > start && para_end < layout->text_count && end == para_end) {
+		++para_end;
+		while (para_end < layout->text_count && layout->text[para_end - 1] != '\n')
+			++para_end;
 	}
 
-	// Inserting after a trailing '\n' at the very end of the document creates a new paragraph.
-	if (start == layout->text_count && layout->text[layout->text_count - 1] == '\n')
-		return NULL;
+	const int32_t text_delta = rep_cp_count - (end - start);
+	int32_t new_para_len = (para_end - para_start) + text_delta;
+	const int32_t new_text_count = layout->text_count + text_delta;
 
-	// Locate the shaping run(s) belonging to the single '\n'-terminated paragraph containing [start, end).
-	const int32_t probe = (start < layout->text_count) ? start : (layout->text_count - 1);
-	int32_t lo = 0, hi = layout->shaping_runs_count;
-	while (lo < hi) {
-		const int32_t mid = lo + (hi - lo) / 2;
-		if (layout->shaping_runs[mid].text_range.end <= probe)
-			lo = mid + 1;
-		else
-			hi = mid;
+	// If deleting the entire last paragraph (e.g. a trailing empty "\n"), include the previous paragraph.
+	if (new_para_len == 0 && para_start > 0) {
+		--para_start;
+		while (para_start > 0 && layout->text[para_start - 1] != '\n')
+			--para_start;
+		new_para_len = (para_end - para_start) + text_delta;
 	}
-	if (lo >= layout->shaping_runs_count)
-		return NULL;
 
-	int32_t first_srun = lo;
-	while (first_srun > 0 && layout->text[layout->shaping_runs[first_srun].text_range.start - 1] != '\n')
-		--first_srun;
-	int32_t last_srun = lo + 1;
-	while (last_srun < layout->shaping_runs_count && layout->text[layout->shaping_runs[last_srun - 1].text_range.end - 1] != '\n')
-		++last_srun;
-
-	const int32_t para_start = layout->shaping_runs[first_srun].text_range.start;
-	const int32_t para_end = layout->shaping_runs[last_srun - 1].text_range.end;
 	if (para_end <= para_start || para_start < 0 || para_end > layout->text_count)
 		return NULL;
-
-	const bool has_trailing_lf = (layout->text[para_end - 1] == '\n');
-	const int32_t para_content_end = has_trailing_lf ? (para_end - 1) : para_end;
-	if (start < para_start || end > para_content_end)
+	if (start < para_start || end > para_end)
 		return NULL;
-
-	const int32_t text_delta = replacement_count - (end - start);
-	const int32_t new_para_len = (para_end - para_start) + text_delta;
-	const int32_t new_text_count = layout->text_count + text_delta;
+	if (para_end < layout->text_count && (end >= para_end || layout->text[para_end - 1] != '\n'))
+		return NULL;
 	if (new_para_len <= 0 || new_text_count <= 0)
 		return NULL;
+	if (para_start == 0 && para_end == layout->text_count)
+		return NULL;
 
-	// Locate the visual line range [first_line, last_line) belonging to this paragraph.
+	// Bound the reshaped span to at most 2 '\n'-delimited paragraphs and reject non-LF paragraph breaks.
+	int32_t spanned_paras = 1;
+	for (int32_t i = para_start; i < para_end; ++i) {
+		const uint32_t cp = layout->text[i];
+		if (skb__is_unsupported_para_break(cp))
+			return NULL;
+		if (cp == '\n' && i + 1 < para_end)
+			++spanned_paras;
+	}
+	if (spanned_paras > 2)
+		return NULL;
+
+	// Locate the shaping run range [first_srun, last_srun) matching [para_start, para_end).
+	// A single Unicode paragraph can span multiple shaping runs (mixed scripts, bidi, emoji, fallback fonts).
+	int32_t sr_lo = 0, sr_hi = layout->shaping_runs_count;
+	while (sr_lo < sr_hi) {
+		const int32_t mid = sr_lo + (sr_hi - sr_lo) / 2;
+		if (layout->shaping_runs[mid].text_range.start < para_start)
+			sr_lo = mid + 1;
+		else
+			sr_hi = mid;
+	}
+	const int32_t first_srun = sr_lo;
+	if (first_srun >= layout->shaping_runs_count || layout->shaping_runs[first_srun].text_range.start != para_start)
+		return NULL;
+
+	int32_t last_srun = first_srun + 1;
+	while (last_srun < layout->shaping_runs_count && layout->shaping_runs[last_srun].text_range.start < para_end)
+		++last_srun;
+	if (layout->shaping_runs[last_srun - 1].text_range.end != para_end)
+		return NULL;
+	if (last_srun < layout->shaping_runs_count && layout->shaping_runs[last_srun].text_range.start != para_end)
+		return NULL;
+	if (first_srun == 0 && last_srun == layout->shaping_runs_count)
+		return NULL;
+
+	// Locate the visual line range [first_line, last_line) belonging to this paragraph span.
 	int32_t fl_lo = 0, fl_hi = layout->lines_count;
 	while (fl_lo < fl_hi) {
 		const int32_t mid = fl_lo + (fl_hi - fl_lo) / 2;
@@ -4325,28 +4370,48 @@ static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, s
 		old_cluster_start < 0 || old_cluster_end < old_cluster_start || old_cluster_end > layout->clusters_count ||
 		old_lrun_start < 0 || old_lrun_end < old_lrun_start || old_lrun_end > layout->layout_runs_count)
 		return NULL;
+	if (first_srun > 0 && (layout->shaping_runs[first_srun - 1].glyph_range.end != old_glyph_start ||
+		layout->shaping_runs[first_srun - 1].cluster_range.end != old_cluster_start))
+		return NULL;
+	if (last_srun < layout->shaping_runs_count && (layout->shaping_runs[last_srun].glyph_range.start != old_glyph_end ||
+		layout->shaping_runs[last_srun].cluster_range.start != old_cluster_end))
+		return NULL;
 
-	// Build and shape ONLY the single edited paragraph.
-	char* para_utf8 = SKB_TEMP_ALLOC(temp_alloc, char, new_para_len);
-	for (int32_t i = para_start; i < start; ++i)
-		para_utf8[i - para_start] = (char)layout->text[i];
-	if (replacement_count > 0)
-		memcpy(para_utf8 + (start - para_start), replacement, (size_t)replacement_count);
-	for (int32_t i = end; i < para_end; ++i)
-		para_utf8[(i - para_start) + text_delta] = (char)layout->text[i];
+	// Build the edited paragraph span directly in UTF-32 and shape ONLY those paragraph(s).
+	uint32_t* para_utf32 = SKB_TEMP_ALLOC(temp_alloc, uint32_t, new_para_len);
+	const int32_t prefix_para_len = start - para_start;
+	if (prefix_para_len > 0)
+		memcpy(para_utf32, layout->text + para_start, (size_t)prefix_para_len * sizeof(uint32_t));
+	if (rep_cp_count > 0) {
+		const int32_t decoded = skb_utf8_to_utf32(replacement, replacement_count, para_utf32 + prefix_para_len, rep_cp_count);
+		if (decoded != rep_cp_count) {
+			SKB_TEMP_FREE(temp_alloc, para_utf32);
+			return NULL;
+		}
+		for (int32_t i = 0; i < rep_cp_count; ++i) {
+			if (skb__is_unsupported_para_break(para_utf32[prefix_para_len + i])) {
+				SKB_TEMP_FREE(temp_alloc, para_utf32);
+				return NULL;
+			}
+		}
+	}
+	const int32_t suffix_para_len = para_end - end;
+	if (suffix_para_len > 0)
+		memcpy(para_utf32 + prefix_para_len + rep_cp_count, layout->text + end, (size_t)suffix_para_len * sizeof(uint32_t));
 
 	const skb_attribute_set_t content_attrs = {
 		.attributes = content->attributes_range.end > content->attributes_range.start
 			? layout->attributes + content->attributes_range.start : NULL,
 		.attributes_count = content->attributes_range.end - content->attributes_range.start,
 	};
-	const skb_content_run_t para_content_run = skb_content_run_make_utf8(para_utf8, new_para_len, content_attrs, content->content_id);
+	const skb_content_run_t para_content_run = skb_content_run_make_utf32(para_utf32, new_para_len, content_attrs, content->content_id);
 	skb_layout_t* edited_para = skb_layout_create_from_runs(temp_alloc, &layout->params, &para_content_run, 1);
-	SKB_TEMP_FREE(temp_alloc, para_utf8);
+	SKB_TEMP_FREE(temp_alloc, para_utf32);
 
 	if (!edited_para || edited_para->flags != 0 || edited_para->decorations_count != 0 ||
 		edited_para->text_count != new_para_len || edited_para->shaping_runs_count <= 0 ||
 		edited_para->lines_count <= 0 || edited_para->content_runs_count != 1 ||
+		edited_para->resolved_direction != layout->resolved_direction ||
 		edited_para->content_runs[0].attributes_range.start != content->attributes_range.start ||
 		edited_para->content_runs[0].attributes_range.end != content->attributes_range.end) {
 		skb_layout_destroy(edited_para);
@@ -4359,11 +4424,50 @@ static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, s
 		return NULL;
 	}
 
-	// When the edited paragraph ends with '\n' and is not the last paragraph in the document,
+	// Verify cross-paragraph script inheritance (skb__itemize resolves COMMON/INHERITED across '\n')
+	// and tab allow-line-break flags (skb__update_text_props sets ALLOW_LINE_BREAK on the char before '\t').
+	if (para_start > 0) {
+		if (skb__is_implicit_script(edited_para->text[0]) &&
+			edited_para->text_props[0].script != layout->text_props[para_start - 1].script) {
+			skb_layout_destroy(edited_para);
+			return NULL;
+		}
+		if ((edited_para->text[0] == SKB_CHAR_HORIZONTAL_TAB) != (layout->text[para_start] == SKB_CHAR_HORIZONTAL_TAB)) {
+			skb_layout_destroy(edited_para);
+			return NULL;
+		}
+	} else if (para_end < layout->text_count &&
+		skb__is_implicit_script(edited_para->text[0]) &&
+		edited_para->text_props[edited_para->text_count - 1].script != layout->text_props[para_end].script) {
+		bool all_implicit = true;
+		for (int32_t i = 0; i < edited_para->text_count; ++i) {
+			if (!skb__is_implicit_script(edited_para->text[i])) {
+				all_implicit = false;
+				break;
+			}
+		}
+		if (all_implicit) {
+			skb_layout_destroy(edited_para);
+			return NULL;
+		}
+	}
+	if (para_end < layout->text_count) {
+		if (edited_para->text_props[edited_para->text_count - 1].script != layout->text_props[para_end - 1].script &&
+			skb__is_implicit_script(layout->text[para_end])) {
+			skb_layout_destroy(edited_para);
+			return NULL;
+		}
+		if (layout->text[para_end] == SKB_CHAR_HORIZONTAL_TAB) {
+			skb_layout_destroy(edited_para);
+			return NULL;
+		}
+	}
+
+	// When there is a suffix paragraph after para_end, edited_para ends with '\n' so
 	// skb__layout_lines appends an extra empty trailing line to edited_para that does not exist
 	// between paragraphs in the full document.
 	int32_t edited_lines_count = edited_para->lines_count;
-	if (has_trailing_lf && para_end < layout->text_count) {
+	if (para_end < layout->text_count) {
 		if (edited_lines_count < 2) {
 			skb_layout_destroy(edited_para);
 			return NULL;
@@ -4535,6 +4639,7 @@ static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, s
 		memcpy(next->layout_runs, layout->layout_runs, (size_t)old_lrun_start * sizeof(*next->layout_runs));
 	for (int32_t i = 0; i < edited_para->layout_runs_count; ++i) {
 		skb_layout_run_t lr = edited_para->layout_runs[i];
+		lr.type = content->type;
 		lr.glyph_range.start += old_glyph_start;
 		lr.glyph_range.end += old_glyph_start;
 		lr.cluster_range.start += old_cluster_start;
@@ -4574,7 +4679,8 @@ static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, s
 		const float baseline_delta = line.baseline - old_baseline;
 
 		if (baseline_delta != 0.f) {
-			if (line.layout_run_range.start != line.layout_run_range.end)
+			if (line.layout_run_range.start != line.layout_run_range.end &&
+				line.culling_bounds.width >= 0.f && line.culling_bounds.height >= 0.f)
 				line.culling_bounds.y += baseline_delta;
 			for (int32_t ri = line.layout_run_range.start; ri < line.layout_run_range.end; ++ri) {
 				skb_layout_run_t* lr = &next->layout_runs[ri];
@@ -4607,7 +4713,8 @@ static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, s
 			const float baseline_delta = line.baseline - old_baseline;
 
 			if (baseline_delta != 0.f) {
-				if (line.layout_run_range.start != line.layout_run_range.end)
+				if (line.layout_run_range.start != line.layout_run_range.end &&
+					line.culling_bounds.width >= 0.f && line.culling_bounds.height >= 0.f)
 					line.culling_bounds.y += baseline_delta;
 				for (int32_t ri = line.layout_run_range.start; ri < line.layout_run_range.end; ++ri) {
 					skb_layout_run_t* lr = &next->layout_runs[ri];
@@ -4649,7 +4756,7 @@ static skb_layout_t* skb__try_multiline_ascii_edit(const skb_layout_t* layout, s
 
 	const float container_width = has_width_constraint ? inner_layout_width : calculated_width;
 	const float content_x = skb_calc_align_offset(
-		skb_get_directional_align(false, horizontal_align), calculated_width, container_width) + next->padding.left;
+		resolved_h_align, calculated_width, container_width) + next->padding.left;
 
 	next->advance_y = next->padding.top + calculated_height + next->padding.bottom;
 	next->bounds.x = content_x - next->padding.left;
@@ -4680,17 +4787,19 @@ skb_layout_t* skb_layout_create_ascii_edit(const skb_layout_t* layout, skb_temp_
 			return NULL;
 		replacement_count = (int32_t)strlen(replacement);
 	}
-	if (replacement_count < 0 || layout->text_count > INT32_MAX - replacement_count)
+	if (replacement_count < 0)
 		return NULL;
-	for (int32_t i = 0; i < replacement_count; ++i)
-		if ((unsigned char)replacement[i] < 0x20 || (unsigned char)replacement[i] > 0x7e)
-			return NULL;
 
 	if (!skb__one_ascii_glyph_per_codepoint(layout))
-		return skb__try_multiline_ascii_edit(layout, temp_alloc, start, end, replacement, replacement_count);
+		return skb__try_multiline_paragraph_edit(layout, temp_alloc, start, end, replacement, replacement_count);
 
-	if (replacement_count > 8)
+	if (replacement_count > 8 || layout->text_count > INT32_MAX - replacement_count)
 		return NULL;
+	for (int32_t i = 0; i < replacement_count; ++i) {
+		const unsigned char c = (unsigned char)replacement[i];
+		if (c < 0x20 || c > 0x7e)
+			return NULL;
+	}
 
 	const int32_t context_start = start > 16 ? start - 16 : 0;
 	const int32_t context_end = end <= layout->text_count - 16 ? end + 16 : layout->text_count;
