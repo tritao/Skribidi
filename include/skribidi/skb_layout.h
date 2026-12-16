@@ -595,7 +595,7 @@ SKB_API skb_layout_t* skb_layout_create_ascii_edit(
 	const skb_layout_t* source, skb_temp_alloc_t* temp_alloc, int32_t start, int32_t end,
 	const char* replacement, int32_t replacement_count);
 
-/** Reuses shaped glyphs around a small edit in a single-run lowercase Latin
+/** Reuses shaped glyphs around a small edit in a single-run printable ASCII
  * layout, then publishes complete geometry in one layout generation.
  * Returns false without changing layout when the edit or shaping seam is not
  * supported. Callers should rebuild normally in that case. Offsets count

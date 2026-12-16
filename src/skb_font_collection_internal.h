@@ -12,6 +12,21 @@
 typedef struct hb_font_t hb_font_t;
 typedef struct hb_set_t hb_set_t;
 
+#define SKB_FONT_MATCH_CACHE_SIZE 32
+#define SKB_FONT_MATCH_CACHE_MAX_RESULTS 16
+
+typedef struct skb__font_match_cache_entry_t {
+	uint64_t generation;
+	uint8_t script;
+	uint8_t font_family;
+	skb_weight_t weight;
+	skb_style_t style;
+	skb_stretch_t stretch;
+	int32_t requested_cap;
+	int32_t results_count;
+	skb_font_handle_t results[SKB_FONT_MATCH_CACHE_MAX_RESULTS];
+} skb__font_match_cache_entry_t;
+
 typedef struct skb_font_collection_t {
 	uint32_t id;				// ID of the font collection.
 	uint64_t generation;			// Changes when fonts are added or removed.
@@ -26,6 +41,8 @@ typedef struct skb_font_collection_t {
 	void* fallback_context;						// Context passed to the fallback function.
 	skb_font_codepoint_fallback_func_t* codepoint_fallback_func;
 	void* codepoint_fallback_context;
+
+	skb__font_match_cache_entry_t match_cache[SKB_FONT_MATCH_CACHE_SIZE];
 
 } skb_font_collection_t;
 
