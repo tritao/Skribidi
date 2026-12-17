@@ -4363,8 +4363,12 @@ static skb_layout_t* skb__try_multiline_paragraph_edit(const skb_layout_t* layou
 	const int32_t old_glyph_end = layout->shaping_runs[last_srun - 1].glyph_range.end;
 	const int32_t old_cluster_start = layout->shaping_runs[first_srun].cluster_range.start;
 	const int32_t old_cluster_end = layout->shaping_runs[last_srun - 1].cluster_range.end;
+	// The document's empty last line has no runs (an empty range at 0): the runs end with the line before it.
+	int32_t old_last_run_line = last_line - 1;
+	if (old_last_run_line > first_line && skb_range_is_empty(layout->lines[old_last_run_line].layout_run_range))
+		--old_last_run_line;
 	const int32_t old_lrun_start = layout->lines[first_line].layout_run_range.start;
-	const int32_t old_lrun_end = layout->lines[last_line - 1].layout_run_range.end;
+	const int32_t old_lrun_end = layout->lines[old_last_run_line].layout_run_range.end;
 
 	if (old_glyph_start < 0 || old_glyph_end < old_glyph_start || old_glyph_end > layout->glyphs_count ||
 		old_cluster_start < 0 || old_cluster_end < old_cluster_start || old_cluster_end > layout->clusters_count ||
@@ -4481,7 +4485,12 @@ static skb_layout_t* skb__try_multiline_paragraph_edit(const skb_layout_t* layou
 		}
 		edited_lines_count -= 1;
 	}
-	if (edited_para->lines[edited_lines_count - 1].layout_run_range.end != edited_para->layout_runs_count) {
+	// A final paragraph ending in '\n' ends with the document's empty last line, which has no runs, as in a full layout.
+	int32_t edited_last_run_line = edited_lines_count - 1;
+	if (para_end == layout->text_count && edited_last_run_line > 0 &&
+		skb_range_is_empty(edited_para->lines[edited_last_run_line].layout_run_range))
+		--edited_last_run_line;
+	if (edited_para->lines[edited_last_run_line].layout_run_range.end != edited_para->layout_runs_count) {
 		skb_layout_destroy(edited_para);
 		return NULL;
 	}
@@ -4669,8 +4678,11 @@ static skb_layout_t* skb__try_multiline_paragraph_edit(const skb_layout_t* layou
 		line.text_range.start += para_start;
 		line.text_range.end += para_start;
 		line.last_grapheme_offset += para_start;
-		line.layout_run_range.start += old_lrun_start;
-		line.layout_run_range.end += old_lrun_start;
+		// An empty line (the document's last) has no runs; a full layout gives it an empty range at 0.
+		if (!skb_range_is_empty(line.layout_run_range)) {
+			line.layout_run_range.start += old_lrun_start;
+			line.layout_run_range.end += old_lrun_start;
+		}
 
 		const float old_baseline = line.baseline;
 		line.bounds.y = cur_y;
@@ -4702,8 +4714,10 @@ static skb_layout_t* skb__try_multiline_paragraph_edit(const skb_layout_t* layou
 		line.text_range.start += text_delta;
 		line.text_range.end += text_delta;
 		line.last_grapheme_offset += text_delta;
-		line.layout_run_range.start += lrun_delta;
-		line.layout_run_range.end += lrun_delta;
+		if (!skb_range_is_empty(line.layout_run_range)) {
+			line.layout_run_range.start += lrun_delta;
+			line.layout_run_range.end += lrun_delta;
+		}
 
 		if (suffix_y_shifted) {
 			const float old_baseline = line.baseline;

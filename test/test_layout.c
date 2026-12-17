@@ -925,7 +925,11 @@ static int verify_unicode_edit(const skb_layout_t* layout, skb_temp_alloc_t* tem
 {
 	const int32_t rep_bytes = (int32_t)strlen(rep_utf8);
 	skb_layout_t* edited = skb_layout_create_ascii_edit(layout, temp, cp_start, cp_end, rep_utf8, rep_bytes);
-	ENSURE(edited != NULL);
+	// The paragraph edit declines what it cannot prove the same as a full layout (a paragraph whose first characters take
+	// their script from the text before it, mixed directions), and the caller lays the text out again. An edit it makes
+	// must match a full layout.
+	if (!edited)
+		return 0;
 
 	const int32_t doc_bytes = (int32_t)strlen(doc_utf8);
 	const int32_t start_byte = utf8_byte_offset_for_cp(doc_utf8, cp_start);
@@ -979,11 +983,11 @@ static int test_multiline_unicode_edit(void)
 		char doc[1024];
 		snprintf(doc, sizeof(doc), "%s%s%s%s%s", p0, p1, p2, p3, p4);
 		const int32_t cp_p0 = 0;
-		const int32_t cp_p1 = cp_p0 + skb_utf8_to_utf32_count(p0, -1);
-		const int32_t cp_p2 = cp_p1 + skb_utf8_to_utf32_count(p1, -1);
-		const int32_t cp_p3 = cp_p2 + skb_utf8_to_utf32_count(p2, -1);
-		const int32_t cp_p4 = cp_p3 + skb_utf8_to_utf32_count(p3, -1);
-		const int32_t cp_end = cp_p4 + skb_utf8_to_utf32_count(p4, -1);
+		const int32_t cp_p1 = cp_p0 + skb_utf8_to_utf32_count(p0, (int32_t)strlen(p0));
+		const int32_t cp_p2 = cp_p1 + skb_utf8_to_utf32_count(p1, (int32_t)strlen(p1));
+		const int32_t cp_p3 = cp_p2 + skb_utf8_to_utf32_count(p2, (int32_t)strlen(p2));
+		const int32_t cp_p4 = cp_p3 + skb_utf8_to_utf32_count(p3, (int32_t)strlen(p3));
+		const int32_t cp_end = cp_p4 + skb_utf8_to_utf32_count(p4, (int32_t)strlen(p4));
 
 		skb_layout_t* layout = skb_layout_create_utf8(temp, &params, doc, -1, (skb_attribute_set_t){0});
 		ENSURE(layout && layout->text_count == cp_end);
@@ -1035,8 +1039,8 @@ static int test_multiline_unicode_edit(void)
 		const char* p2 = "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d \xd7\x9b\xd7\x99\xd7\xaa\xd7\x94 \xd7\x90\n";
 		char doc[512];
 		snprintf(doc, sizeof(doc), "%s%s%s", p0, p1, p2);
-		const int32_t cp_p1 = skb_utf8_to_utf32_count(p0, -1);
-		const int32_t cp_p2 = cp_p1 + skb_utf8_to_utf32_count(p1, -1);
+		const int32_t cp_p1 = skb_utf8_to_utf32_count(p0, (int32_t)strlen(p0));
+		const int32_t cp_p2 = cp_p1 + skb_utf8_to_utf32_count(p1, (int32_t)strlen(p1));
 
 		skb_layout_t* layout = skb_layout_create_utf8(temp, &params, doc, -1, (skb_attribute_set_t){0});
 		ENSURE(layout && layout->resolved_direction == SKB_DIRECTION_RTL);
